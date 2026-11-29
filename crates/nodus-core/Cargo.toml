@@ -7,6 +7,7 @@ publish = false
 description = "Ядро Nodus: локальное хранилище, модель, команды и события (без UI и сети)"
 
 [dependencies]
+image.workspace = true
 openmls = "0.9.2"
 openmls_basic_credential = "0.6.0"
 openmls_rust_crypto = "0.6.0"

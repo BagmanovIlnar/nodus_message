@@ -56,6 +56,14 @@ pub enum Message {
     ForwardTo(usize),
     /// Секция «Запросы»: свернуть/развернуть, «Принять».
     RequestsToggle,
+    /// Группы (ADR‑027): окно «Новая группа»/«Добавить», список участников.
+    GroupNew,
+    GroupAdd(i64),
+    GroupName(String),
+    GroupToggle(i64),
+    GroupCreate,
+    GroupInfo(i64),
+    GroupMembers(i64, std::result::Result<Vec<String>, String>),
     RequestAccept(i64),
     /// Файл с приглашением (ссылка в тексте или QR на картинке): кнопка в окне
     /// «Новый чат» и перетаскивание файла на окно.
@@ -71,6 +79,10 @@ pub enum Message {
     FileSave(i64),
     FileSaveTo(i64, Option<PathBuf>),
     FileSaved(Result<(), String>),
+    /// Открыть вложение: картинку — в просмотрщике, остальное — системной программой.
+    FileOpen(i64),
+    FileOpened(i64, Opened),
+    ViewerClose,
     /// Вложение не скачалось — начать заново.
     FileRetry(i64),
     /// «×» у полосы ответа или правки, а также Esc.
@@ -156,6 +168,28 @@ pub struct Dialog {
     pub name: String,
     /// Почему «Добавить» не сработало — показывается под полем.
     pub error: Option<String>,
+}
+
+/// Окно «Новая группа» (или «Добавить в группу`add_to`»): название и кого берём.
+#[derive(Default)]
+pub struct GroupDialog {
+    pub name: String,
+    pub add_to: Option<i64>,
+    /// Личные чаты, чьи собеседники отмечены.
+    pub picked: std::collections::BTreeSet<i64>,
+}
+
+/// «3 участника», «1 участник», «5 участников», «21 участник».
+fn participants(n: usize) -> String {
+    let word = match n % 100 {
+        11..=14 => "участников",
+        _ => match n % 10 {
+            1 => "участник",
+            2..=4 => "участника",
+            _ => "участников",
+        },
+    };
+    format!("{n} {word}")
 }
 
 /// Поле «Новый чат»: ссылка приглашения проверяется целиком (ключи в ней
@@ -359,6 +393,17 @@ pub struct App {
     /// Чат, который появится после подключения, открыть сразу.
     open_new: bool,
     shot: Option<Shot>,
+    /// Просмотрщик картинки поверх окна.
+    pub viewer: Option<Viewer>,
+    pub group_dialog: Option<GroupDialog>,
+    /// Открытый список участников (чат группы).
+    pub group_info: Option<i64>,
+    /// Состав групп по чатам — как его знает ядро.
+    pub members: std::collections::HashMap<i64, Vec<String>>,
+    /// Кто печатает: чат → момент последнего сигнала «печатает…».
+    typing: HashMap<i64, Instant>,
+    /// Когда последний раз сигналили «печатает…» — не чаще TYPING_EVERY.
+    typed_at: Option<Instant>,
     engine: Engine,
 }
 
@@ -369,6 +414,8 @@ struct Shot {
     wait_contact: bool,
     /// Ждать первого настоящего контакта (снимок с `--wait-chat`).
     wait_chat: bool,
+    /// Открыть просмотрщик последней картинки (снимок с `--viewer`).
+    viewer: bool,
 }
 
 #[derive(Default)]
@@ -397,12 +444,16 @@ struct Args {
     profile: Option<String>,
     /// Открыть окно «Новый чат» (для снимка).
     dialog: bool,
+    /// Снять окно с открытым просмотрщиком последней картинки.
+    viewer: bool,
     /// Открыть список «Переслать…» для сообщения с этим id (для снимка).
     forward: Option<i64>,
     /// Отправить файл в открытый чат сразу после запуска (проверка без диалога).
     pub attach: Option<PathBuf>,
     /// Открыть окно настроек (для снимка).
     settings: bool,
+    /// Снимок: открыть окно «Новая группа».
+    group: bool,
     /// Снимок «Информации о контакте» первого собеседника, с которым установлено соединение.
     contact: bool,
     /// Ждать первого настоящего контакта (например, запроса) и снять окно.
@@ -431,7 +482,9 @@ fn parse_args() -> Args {
             "--name" => args.name = value(),
             "--profile" => args.profile = value(),
             "--dialog" => args.dialog = true,
+            "--viewer" => args.viewer = true,
             "--settings" => args.settings = true,
+            "--group" => args.group = true,
             "--contact" => args.contact = true,
             "--wait-chat" => args.wait_chat = true,
             "--connect" => args.connect = value(),
@@ -507,6 +560,12 @@ impl App {
             contact: None,
             qr: None,
             forward: None,
+            viewer: None,
+            group_dialog: args.group.then(GroupDialog::default),
+            group_info: None,
+            members: Default::default(),
+            typing: HashMap::new(),
+            typed_at: None,
             requests_open: true,
             thumbs: HashMap::new(),
             attach_later: args.attach.clone().filter(|_| args.wait_chat),
@@ -530,6 +589,7 @@ impl App {
                 frames: 0,
                 wait_contact: args.contact,
                 wait_chat: args.wait_chat,
+                viewer: args.viewer,
             }),
             engine,
         }
@@ -615,6 +675,13 @@ impl App {
     }
 
     /// Сообщение открытого чата.
+    /// Собеседник в этом чате сейчас печатает (сигнал не старше TYPING_TTL).
+    fn typing_now(&self, conversation_id: i64) -> bool {
+        self.typing
+            .get(&conversation_id)
+            .is_some_and(|at| at.elapsed() < TYPING_TTL)
+    }
+
     fn message(&self, id: i64) -> Option<CoreMessage> {
         self.chats[self.selected]
             .messages
@@ -1028,6 +1095,17 @@ fn trace(s: impl std::fmt::Display) {
 }
 
 /// Команда ядру; ответ придёт сообщением `Message::Core`.
+/// Состав группы: подпись чата и список участников.
+fn group_members(engine: &Engine, conversation_id: i64) -> Task<Message> {
+    Task::future(engine.call(Command::GroupMembers { conversation_id })).map(move |r| {
+        let names = r.and_then(|r| match r {
+            Reply::Members(names) => Ok(names),
+            _ => Err("ожидали состав группы".into()),
+        });
+        Message::GroupMembers(conversation_id, names.map_err(|e| e.to_string()))
+    })
+}
+
 fn call(engine: &Engine, cmd: Command) -> Task<Message> {
     Task::future(engine.call(cmd)).map(|r| Message::Core(r.map_err(|e| e.to_string())))
 }
@@ -1081,7 +1159,29 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             trace("отправить");
             return app.send();
         }
-        Message::EditorAction(action) => app.editor.perform(action),
+        Message::EditorAction(action) => {
+            let typing = matches!(action, text_editor::Action::Edit(_));
+            app.editor.perform(action);
+            if app.editor.text().trim().is_empty() {
+                app.typed_at = None;
+            }
+            // «Печатает…» — не чаще раза в TYPING_EVERY, пока в поле что-то есть.
+            let chat = &app.chats[app.selected];
+            if typing
+                && chat.core
+                && chat.trust.is_some()
+                && !app.editor.text().trim().is_empty()
+                && app.typed_at.is_none_or(|at| at.elapsed() > TYPING_EVERY)
+            {
+                app.typed_at = Some(Instant::now());
+                return call(
+                    &app.engine,
+                    Command::Typing {
+                        conversation_id: chat.id,
+                    },
+                );
+            }
+        }
         Message::OpenMenu(id) => app.menu = Some(Menu { id, at: app.cursor }),
         Message::CloseMenu => app.menu = None,
         Message::Retry(id) => {
@@ -1089,6 +1189,9 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             return call(&app.engine, Command::RetryMessage { id });
         }
         Message::Escape => {
+            if app.viewer.take().is_some() {
+                return Task::none();
+            }
             if app.forward.take().is_some() {
                 return Task::none();
             }
@@ -1097,6 +1200,8 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 || app.settings.take().is_some()
                 || app.dialog.take().is_some()
                 || app.contact.take().is_some()
+                || app.group_info.take().is_some()
+                || app.group_dialog.take().is_some()
             {
                 return Task::none();
             }
@@ -1227,6 +1332,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         },
         Message::CursorMoved(position) => app.cursor = position,
         Message::Tick(_) => {
+            app.typing.retain(|_, at| at.elapsed() < TYPING_TTL);
             app.sending.retain(|(id, at)| {
                 let Some(state) = demo_state_after(at.elapsed().as_millis() as i64) else {
                     return true;
@@ -1255,6 +1361,9 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 }
                 // Миниатюры картинок должны успеть приготовиться.
                 if app.thumbs.values().any(|t| matches!(t, Thumb::Loading)) {
+                    return Task::none();
+                }
+                if shot.viewer && app.viewer.is_none() {
                     return Task::none();
                 }
                 shot.frames += 1;
@@ -1307,6 +1416,8 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 app.qr = iced::widget::qr_code::Data::new(url.as_bytes()).ok();
                 app.invite = Some(url);
             }
+            // Состав группы приходит отдельным сообщением (GroupMembers).
+            Reply::Members(_) => {}
             Reply::Contact(info) => app.contact = Some(info),
             Reply::Conversation(c) => {
                 let refresh = app.contact.is_some();
@@ -1356,13 +1467,24 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 conversation_id,
                 id,
             } => app.remove(conversation_id, id),
-            EventData::ConversationUpdated(c) => return apply_conversation(app, &c),
+            EventData::ConversationUpdated(c) => {
+                let task = apply_conversation(app, &c);
+                if c.kind.is_group() {
+                    // Состав мог измениться — подпись «N участников» обновляем.
+                    let id = c.id;
+                    return Task::batch([task, group_members(&app.engine, id)]);
+                }
+                return task;
+            }
             EventData::ConversationDeleted(id) => app.remove_chat(id),
             EventData::SettingsChanged(key, _) => {
                 // Имя уезжает в ссылку приглашения — пересобираем её.
                 if key == "profile.name" && !app.my_address.is_empty() {
                     return call(&app.engine, Command::GetInvite);
                 }
+            }
+            EventData::Typing { conversation_id } => {
+                app.typing.insert(conversation_id, Instant::now());
             }
             EventData::Presence {
                 conversation_id,
@@ -1422,6 +1544,65 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 ]);
             }
         }
+        Message::GroupNew => {
+            app.chat_menu = None;
+            app.group_dialog = Some(GroupDialog::default());
+        }
+        Message::GroupAdd(id) => {
+            app.chat_menu = None;
+            app.group_info = None;
+            app.group_dialog = Some(GroupDialog {
+                add_to: Some(id),
+                ..Default::default()
+            });
+        }
+        Message::GroupName(name) => {
+            if let Some(d) = app.group_dialog.as_mut() {
+                d.name = name;
+            }
+        }
+        Message::GroupToggle(id) => {
+            if let Some(d) = app.group_dialog.as_mut()
+                && !d.picked.insert(id)
+            {
+                d.picked.remove(&id);
+            }
+        }
+        Message::GroupCreate => {
+            let Some(d) = app.group_dialog.take() else {
+                return Task::none();
+            };
+            let members: Vec<i64> = d.picked.into_iter().collect();
+            let name = d.name.trim().to_owned();
+            let cmd = match d.add_to {
+                Some(conversation_id) => Command::GroupAdd {
+                    conversation_id,
+                    members,
+                },
+                None => Command::CreateGroup {
+                    name: if name.is_empty() {
+                        "Группа".into()
+                    } else {
+                        name
+                    },
+                    members,
+                },
+            };
+            return call(&app.engine, cmd);
+        }
+        Message::GroupInfo(id) => {
+            app.chat_menu = None;
+            app.group_info = Some(id);
+            return group_members(&app.engine, id);
+        }
+        Message::GroupMembers(id, Ok(names)) => {
+            let status = participants(names.len());
+            app.members.insert(id, names);
+            if let Some(chat) = app.chats.iter_mut().find(|c| c.id == id) {
+                chat.status = status;
+            }
+        }
+        Message::GroupMembers(_, Err(e)) => app.banner = Some(e),
         Message::DialogClose => app.dialog = None,
         Message::DialogTarget(target) => {
             trace(format!("адрес или приглашение: {target:?}"));
@@ -1598,7 +1779,14 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::Thumb(id, thumb) => {
             app.thumbs
                 .insert(id, thumb.map_or(Thumb::Broken, Thumb::Image));
-            return Task::none();
+            // Снимок с `--viewer`: картинка готова — открыть её просмотрщиком.
+            if matches!(app.thumbs.get(&id), Some(Thumb::Image(_)))
+                && app.shot.as_ref().is_some_and(|s| s.viewer)
+                && app.viewer.is_none()
+                && let Some(m) = app.message(id)
+            {
+                return Task::future(open_attachment(app.engine.clone(), m));
+            }
         }
         Message::FileSave(id) => {
             let name = app
@@ -1632,6 +1820,18 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             app.banner = Some(format!("Не удалось сохранить: {error}"));
             return Task::none();
         }
+        Message::FileOpen(id) => {
+            let Some(m) = app.message(id) else {
+                return Task::none();
+            };
+            return Task::future(open_attachment(app.engine.clone(), m));
+        }
+        Message::ViewerClose => app.viewer = None,
+        Message::FileOpened(_, Opened::System) => {}
+        Message::FileOpened(_, Opened::Viewer(viewer)) => app.viewer = Some(viewer),
+        Message::FileOpened(_, Opened::Failed(error)) => {
+            app.banner = Some(format!("Не удалось открыть: {error}"));
+        }
         Message::FileRetry(id) => return call(&app.engine, Command::RetryFile { id }),
         Message::InvitePick => return pick_invite_file(),
         Message::InviteFile(path) => return load_invite(path),
@@ -1658,6 +1858,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         }
         Message::ChatDelete(id) => {
             app.chat_menu = None;
+            app.group_info = None;
             if app.chat_index(id).is_some_and(|i| !app.chats[i].core) {
                 app.remove_chat(id);
                 return Task::none();
@@ -1734,6 +1935,108 @@ async fn load_thumb(engine: Engine, id: i64) -> Message {
         _ => None,
     };
     Message::Thumb(id, thumb)
+}
+
+const TYPING_EVERY: Duration = Duration::from_millis(2500);
+const TYPING_TTL: Duration = Duration::from_secs(5);
+
+/// Чем закончилось «открыть вложение».
+#[derive(Clone, Debug)]
+pub enum Opened {
+    /// Картинка — в просмотрщике поверх окна.
+    Viewer(Viewer),
+    /// Открыто системной программой (копия во временной папке).
+    System,
+    Failed(String),
+}
+
+/// Просмотрщик картинки: полный размер в памяти, без записи на диск.
+#[derive(Clone, Debug)]
+pub struct Viewer {
+    pub id: i64,
+    pub handle: iced::widget::image::Handle,
+    pub caption: String,
+}
+
+/// «Открыть вложение»: картинка — в просмотрщик (полный размер в памяти),
+/// остальное — системной программой из временной папки.
+async fn open_attachment(engine: Engine, m: CoreMessage) -> Message {
+    let id = m.id;
+    let bytes = match engine.call(Command::ReadFile { id }).await {
+        Ok(Reply::File(bytes)) => bytes,
+        Ok(_) => return Message::FileOpened(id, Opened::Failed("файла у сообщения нет".into())),
+        Err(e) => return Message::FileOpened(id, Opened::Failed(e.to_string())),
+    };
+    if m.attachment
+        .as_ref()
+        .is_some_and(|a| a.kind == FileKind::Image)
+    {
+        let caption = m.text.clone();
+        // Декодирование полного размера — не в потоке интерфейса.
+        let (tx, rx) = iced::futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(
+                image::load_from_memory(&bytes)
+                    .ok()
+                    .map(|img| img.to_rgba8())
+                    .map(|rgba| Viewer {
+                        id,
+                        handle: iced::widget::image::Handle::from_rgba(
+                            rgba.width(),
+                            rgba.height(),
+                            rgba.into_raw(),
+                        ),
+                        caption,
+                    }),
+            );
+        });
+        return match rx.await.ok().flatten() {
+            Some(viewer) => Message::FileOpened(id, Opened::Viewer(viewer)),
+            None => Message::FileOpened(id, Opened::Failed("картинка не разбирается".into())),
+        };
+    }
+    Message::FileOpened(id, open_with_system(&m, &bytes))
+}
+
+/// Открыть документ той программой, что система выбрала для таких файлов.
+/// Единственное место, где открытый файл попадает на диск (временная папка).
+fn open_with_system(m: &CoreMessage, bytes: &[u8]) -> Opened {
+    let path = open_path(
+        m.attachment
+            .as_ref()
+            .map_or("nodus-file", |a| a.name.as_str()),
+    );
+    let mut cmd = std::process::Command::new(if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(target_os = "windows") {
+        "explorer"
+    } else {
+        "xdg-open"
+    });
+    let opened = std::fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new(".")))
+        .and_then(|()| std::fs::write(&path, bytes))
+        .and_then(|()| cmd.arg(&path).status())
+        .map(|status| status.success());
+    match opened {
+        Ok(true) => Opened::System,
+        Ok(false) => Opened::Failed(format!("{}: система не открыла", path.display())),
+        Err(e) => Opened::Failed(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Куда положить копию для системной программы. Имя прислал собеседник: ни
+/// разделителей, ни управляющих символов, ни скрытых имён.
+fn open_path(name: &str) -> std::path::PathBuf {
+    let clean: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':'))
+        .collect();
+    let name = if clean.is_empty() || clean.starts_with('.') {
+        "nodus-file"
+    } else {
+        &clean
+    };
+    std::env::temp_dir().join("nodus-open").join(name)
 }
 
 /// Состояние миниатюры картинки-вложения.
@@ -2105,6 +2408,96 @@ mod tests {
             app.banner.as_deref(),
             Some("Не удалось сохранить: диск полный")
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// «Печатает…»: сигнал собеседника зажигает индикатор, гаснет через TYPING_TTL;
+    /// в пустом поле и в демо-чате сигнал не шлём.
+    #[test]
+    fn typing_indicator_lights_and_expires() {
+        let engine = Engine::start(nodus_core::Storage::open_in_memory().unwrap());
+        let mut app = App::new(&demo_args(), engine);
+        let id = app.chats[0].id;
+        let _ = update(
+            &mut app,
+            Message::EditorAction(text_editor::Action::Edit(text_editor::Edit::Insert('п'))),
+        );
+        assert!(app.typed_at.is_none(), "демо-чат — не сигналит");
+        app.chats[0].core = true;
+        app.chats[0].trust = Some(nodus_core::Trust::Confirmed);
+        app.editor = text_editor::Content::new();
+        let _ = update(
+            &mut app,
+            Message::EditorAction(text_editor::Action::Edit(text_editor::Edit::Insert('п'))),
+        );
+        assert!(app.typed_at.is_some());
+        app.typed_at = None;
+        let _ = update(
+            &mut app,
+            Message::Event(Event {
+                id: 1,
+                data: EventData::Typing {
+                    conversation_id: id,
+                },
+            }),
+        );
+        assert!(app.typing_now(id));
+        // Сигнал старше TYPING_TTL — очередной тик его гасит.
+        app.typing.insert(id, Instant::now() - TYPING_TTL);
+        let _ = update(&mut app, Message::Tick(Instant::now()));
+        assert!(!app.typing_now(id));
+    }
+
+    /// «Открыть»: картинка — просмотрщиком (полный размер, без записи на диск),
+    /// Esc закрывает; имя чужого документа не выведет путь за временную папку.
+    #[test]
+    fn image_opens_in_viewer_and_docs_get_a_safe_name() {
+        let engine = Engine::start(nodus_core::Storage::open_in_memory().unwrap());
+        let mut app = App::new(&demo_args(), engine.clone());
+        let _ = update(&mut app, Message::Core(Ok(Reply::Messages(Vec::new()))));
+        let mut events = engine.subscribe();
+        let dir = std::env::temp_dir().join(format!("nodus-ui-view-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("вид.png");
+        image::RgbaImage::from_pixel(400, 300, image::Rgba([30, 144, 255, 255]))
+            .save(&path)
+            .unwrap();
+        let _ = update(&mut app, Message::AttachFile(path));
+        let event = iced::futures::executor::block_on(nodus_core::next_event(&mut events)).unwrap();
+        let EventData::MessageAdded(sent) = event.data.clone() else {
+            panic!("ожидал новое сообщение, пришло {:?}", event.data)
+        };
+        let _ = update(&mut app, Message::Event(event));
+        let m = app.chats[0].messages[0].clone();
+        let Message::FileOpened(id, Opened::Viewer(viewer)) =
+            iced::futures::executor::block_on(open_attachment(engine, m))
+        else {
+            panic!("картинка открывается просмотрщиком")
+        };
+        assert_eq!(id, sent.id);
+        assert!(matches!(
+            viewer.handle,
+            iced::widget::image::Handle::Rgba {
+                width: 400,
+                height: 300,
+                ..
+            }
+        ));
+        assert_eq!(viewer.caption, sent.text);
+        let _ = update(&mut app, Message::FileOpened(id, Opened::Viewer(viewer)));
+        assert!(app.viewer.is_some());
+        let _ = update(&mut app, Message::Escape);
+        assert!(app.viewer.is_none());
+        let name = |s: &str| {
+            open_path(s)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        assert_eq!(name("отчёт.pdf"), "отчёт.pdf");
+        assert_eq!(name("../../etc/passwd"), "nodus-file");
+        assert_eq!(name("C:\\Windows\\evil.exe"), "CWindowsevil.exe");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2917,5 +3310,76 @@ mod tests {
         if let Ok(expected) = std::env::var("NODUS_QR_URL") {
             assert_eq!(url, expected, "ссылка из QR совпала с исходной");
         }
+    }
+
+    /// Группы: окно собирает отмеченные личные чаты, ядро отвечает составом —
+    /// подпись «N участников» и список для окна.
+    #[test]
+    fn group_dialog_and_members() {
+        assert_eq!(participants(1), "1 участник");
+        assert_eq!(participants(2), "2 участника");
+        assert_eq!(participants(5), "5 участников");
+        assert_eq!(participants(21), "21 участник");
+        assert_eq!(participants(11), "11 участников");
+        let engine = Engine::start(nodus_core::Storage::open_in_memory().unwrap());
+        let mut app = App::new(&demo_args(), engine);
+        let group = nodus_core::Conversation {
+            id: 100_002,
+            kind: nodus_core::ConversationKind::Group,
+            title: "Пятница".into(),
+            muted: false,
+            pinned: false,
+            pinned_message_id: None,
+            read_up_to: 0,
+            draft: None,
+            created_at: 1,
+            peer_aid: None,
+            group_id: Some(vec![9; 16]),
+            address: None,
+            peer_root: None,
+            peer_device: None,
+            trust: nodus_core::Trust::FirstKey,
+            blocked: false,
+            accepted: true,
+        };
+        let _ = update(
+            &mut app,
+            Message::Event(nodus_core::Event {
+                id: 1,
+                data: EventData::ConversationUpdated(group),
+            }),
+        );
+        let i = app.chat_index(100_002).expect("группа в списке");
+        assert!(app.chats[i].group && app.chats[i].core);
+        assert_eq!(app.chats[i].status, "", "состав ещё не известен");
+        let _ = update(
+            &mut app,
+            Message::GroupMembers(
+                100_002,
+                Ok(vec!["Алиса (вы)".into(), "Боб".into(), "Кэрол".into()]),
+            ),
+        );
+        assert_eq!(app.chats[i].status, "3 участника");
+        assert_eq!(app.members[&100_002].len(), 3);
+
+        // Окно новой группы: отметка ставится и снимается, «Создать» уходит ядру.
+        let _ = update(&mut app, Message::GroupNew);
+        assert!(app.group_dialog.is_some());
+        let _ = update(&mut app, Message::GroupName("  Пятница ".into()));
+        let _ = update(&mut app, Message::GroupToggle(100_001));
+        let _ = update(&mut app, Message::GroupToggle(3));
+        let _ = update(&mut app, Message::GroupToggle(3));
+        assert_eq!(app.group_dialog.as_ref().unwrap().picked.len(), 1);
+        let task = update(&mut app, Message::GroupCreate);
+        assert!(app.group_dialog.is_none(), "окно закрыто");
+        drop(task);
+        let _ = update(&mut app, Message::GroupAdd(100_002));
+        assert_eq!(app.group_dialog.as_ref().unwrap().add_to, Some(100_002));
+        let _ = update(&mut app, Message::Escape);
+        assert!(app.group_dialog.is_none(), "Esc закрывает");
+        let _ = update(&mut app, Message::GroupInfo(100_002));
+        assert_eq!(app.group_info, Some(100_002));
+        let _ = update(&mut app, Message::Escape);
+        assert!(app.group_info.is_none());
     }
 }

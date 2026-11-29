@@ -56,6 +56,9 @@ fn migrations_apply_backup_and_checksum() {
         "identity",
         "devices",
         "files",
+        "members",
+        "receipts",
+        "group_commits",
     ] {
         assert!(tables(&conn).contains(&t.to_string()), "нет таблицы {t}");
     }
@@ -63,6 +66,7 @@ fn migrations_apply_backup_and_checksum() {
         history(&conn),
         [
             "files",
+            "groups",
             "identity",
             "initial",
             "peers",
@@ -90,6 +94,11 @@ fn migrations_apply_backup_and_checksum() {
     raw(&path, &key)
         .execute_batch(
             "DROP TABLE files; DROP TABLE devices; DROP TABLE identity;
+             DROP TABLE members; DROP TABLE receipts; DROP TABLE group_commits;
+             DROP INDEX messages_remote;
+             ALTER TABLE messages DROP COLUMN sender_aid;
+             ALTER TABLE messages DROP COLUMN read_ack;
+             CREATE UNIQUE INDEX messages_remote ON messages (conversation_id, remote_id);
              ALTER TABLE conversations DROP COLUMN peer_root;
              ALTER TABLE conversations DROP COLUMN peer_device;
              ALTER TABLE conversations DROP COLUMN trust;
@@ -97,7 +106,7 @@ fn migrations_apply_backup_and_checksum() {
              ALTER TABLE conversations DROP COLUMN accepted;
              ALTER TABLE messages DROP COLUMN forwarded_from;
              DELETE FROM refinery_schema_history
-                 WHERE name IN ('identity', 'trust', 'requests_forward', 'files');",
+                 WHERE name IN ('groups', 'identity', 'trust', 'requests_forward', 'files');",
         )
         .unwrap();
     drop(open(&path, &key).unwrap());
@@ -112,7 +121,8 @@ fn migrations_apply_backup_and_checksum() {
     assert!(tables(&conn).contains(&"identity".to_string()));
     assert!(columns(&conn).contains(&"trust".to_string()));
     assert!(columns(&conn).contains(&"accepted".to_string()));
-    assert_eq!(history(&conn).len(), 6);
+    assert!(tables(&conn).contains(&"members".to_string()));
+    assert_eq!(history(&conn).len(), 7);
 
     // Контрольная сумма применённой миграции не сошлась — база не открывается.
     conn.execute(
@@ -1845,6 +1855,93 @@ fn redial_reaches_the_saved_address() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// «Печатает…» и «прочитано»: служебные кадры едут по проверенному соединению;
+/// прочитанные сообщения получают состояние Read (в базе, не только в событии).
+#[test]
+fn typing_and_read_receipt_travel() {
+    let dir = fresh_dir("typing");
+    let port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let (a, b) = (open_in(&dir, "a.db", 1), open_in(&dir, "b.db", 2));
+    let mut ea = a.subscribe();
+    names(&a, &b);
+    let _ = listening(&a);
+    let Reply::Listening(_) = b.call_blocking(Command::StartListening { port }).unwrap() else {
+        unreachable!()
+    };
+    a.call_blocking(Command::Connect {
+        target: format!("127.0.0.1:{port}"),
+    })
+    .unwrap();
+    let ca = secured_conv(&mut ea, false);
+    wait_until(&mut ea, |d| online(d, ca.id, true));
+    let Reply::Conversations(list) = b.call_blocking(Command::ListConversations).unwrap() else {
+        unreachable!()
+    };
+    let cb = list
+        .into_iter()
+        .find(|c| c.peer_aid.is_some())
+        .expect("у Боба есть чат с Алисой");
+
+    // «Печатает…» приходит в чат собеседника; чужой или несуществующий чат — без ошибки.
+    assert_eq!(
+        b.call_blocking(Command::Typing {
+            conversation_id: SAVED_ID
+        })
+        .unwrap(),
+        Reply::Ok
+    );
+    assert_eq!(
+        b.call_blocking(Command::Typing {
+            conversation_id: cb.id + 1000
+        })
+        .unwrap(),
+        Reply::Ok
+    );
+    assert_eq!(
+        b.call_blocking(Command::Typing {
+            conversation_id: cb.id
+        })
+        .unwrap(),
+        Reply::Ok
+    );
+    assert!(matches!(
+        wait_until(&mut ea, |d| matches!(d, EventData::Typing { .. })),
+        EventData::Typing {
+            conversation_id
+        } if conversation_id == ca.id
+    ));
+
+    // Боб прочитал — у Алисы сообщение «прочитано» (состояние Read) и так же в базе.
+    let m = send(&a, ca.id, "прочитай меня");
+    b.call_blocking(Command::MarkRead {
+        conversation_id: cb.id,
+    })
+    .unwrap();
+    wait_until(
+        &mut ea,
+        |d| matches!(d, EventData::MessageUpdated(x) if x.id == m.id && x.state == Some(OutboxState::Read)),
+    );
+    let Reply::Messages(ms) = a
+        .call_blocking(Command::LoadMessages {
+            conversation_id: ca.id,
+            before: None,
+            limit: 10,
+        })
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        ms.iter().find(|x| x.id == m.id).unwrap().state,
+        Some(OutboxState::Read)
+    );
+    drop((a, b));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Вложение (ADR-025): файл едет окнами под одноразовым ключом из сообщения MLS,
 /// на диске у обоих — шифротекст; падение посреди загрузки — дочкачивается после
 /// нового соединения; битый файл не открывается; удаление убирает и файл.
@@ -1947,4 +2044,224 @@ fn files_travel_in_windows_and_resume() {
     assert_eq!(std::fs::read_dir(&files).unwrap().count(), 1);
     drop((a, b));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// --- группы (ADR‑027) ----------------------------------------------------------
+
+/// Кто пришёл в группу (её чат — по событию).
+fn group_chat(rx: &mut Rx, title: &str) -> Conversation {
+    wait_until(
+        rx,
+        |d| matches!(d, EventData::ConversationUpdated(c) if c.kind.is_group() && c.title == title),
+    )
+    .into_conversation()
+}
+
+trait IntoConversation {
+    fn into_conversation(self) -> Conversation;
+}
+
+impl IntoConversation for EventData {
+    fn into_conversation(self) -> Conversation {
+        match self {
+            EventData::ConversationUpdated(c) => c,
+            other => panic!("ожидали разговор, получили {other:?}"),
+        }
+    }
+}
+
+/// Состав группы стал таким (не дольше 10 с).
+fn wait_members(e: &Engine, conversation_id: i64, n: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while members(e, conversation_id).len() != n {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "в группе {:?} вместо {n}",
+            members(e, conversation_id)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn members(e: &Engine, conversation_id: i64) -> Vec<String> {
+    let Reply::Members(names) = e
+        .call_blocking(Command::GroupMembers { conversation_id })
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    names
+}
+
+/// Группа из трёх, где Боб и Кэрол друг с другом не знакомы: сообщения и
+/// квитанции доходят пересылкой через Алису, имя отправителя известно; правка
+/// и удаление видны всем; опоздавшая Кэрол получает недоставленное после
+/// переподключения, уход и повторное добавление меняют состав у всех.
+#[test]
+fn groups_work_over_direct_connections() {
+    let dir = fresh_dir("groups");
+    let (a, b, c) = (
+        open_in(&dir, "a.db", 1),
+        open_in(&dir, "b.db", 2),
+        open_in(&dir, "c.db", 3),
+    );
+    let (mut ea, mut eb, mut ec) = (a.subscribe(), b.subscribe(), c.subscribe());
+    for (e, name) in [(&a, "Алиса"), (&b, "Боб"), (&c, "Кэрол")] {
+        e.call_blocking(Command::SetSetting {
+            key: "profile.name".into(),
+            value: name.into(),
+        })
+        .unwrap();
+    }
+    let addr_b = listening(&b);
+    let addr_c = listening(&c);
+    let _ = listening(&a);
+    let dm = |rx: &mut Rx| {
+        wait_until(
+            rx,
+            |d| matches!(d, EventData::ConversationUpdated(c) if c.is_secured() && !c.kind.is_group()),
+        )
+        .into_conversation()
+    };
+    a.call_blocking(Command::Connect { target: addr_b })
+        .unwrap();
+    a.call_blocking(Command::Connect { target: addr_c })
+        .unwrap();
+    let (cb, cc) = (dm(&mut eb), dm(&mut ec));
+    // Чаты Алисы с Бобом и Кэрол — их id в её базе (в чужих базах id другие).
+    let mut mine = Vec::new();
+    wait_until(&mut ea, |d| {
+        if let EventData::ConversationUpdated(c) = d
+            && c.is_secured()
+            && !mine.iter().any(|x: &Conversation| x.id == c.id)
+        {
+            mine.push(c.clone());
+        }
+        mine.len() == 2
+    });
+    let mine = |who: &str| mine.iter().find(|c| c.title == who).unwrap().id;
+    wait_until(&mut ea, |d| {
+        matches!(d, EventData::Presence { online: true, .. })
+    });
+    wait_until(&mut eb, |d| online(d, cb.id, true));
+    wait_until(&mut ec, |d| online(d, cc.id, true));
+    let _ = cb;
+
+    // Сборка: Алиса выбирает Боба и Кэрол — у всех появляется чат «Пятница».
+    a.call_blocking(Command::CreateGroup {
+        name: "Пятница".into(),
+        members: vec![mine("Боб"), mine("Кэрол")],
+    })
+    .unwrap();
+    let (ga, gb, gc) = (
+        group_chat(&mut ea, "Пятница"),
+        group_chat(&mut eb, "Пятница"),
+        group_chat(&mut ec, "Пятница"),
+    );
+    for (e, id) in [(&a, ga.id), (&b, gb.id), (&c, gc.id)] {
+        let mut names: Vec<String> = members(e, id)
+            .iter()
+            .map(|n| n.replace(" (вы)", ""))
+            .collect();
+        names.sort();
+        assert_eq!(names, ["Алиса", "Боб", "Кэрол"], "состав у каждого");
+    }
+    // Не группа — не отвечает.
+    assert!(
+        a.call_blocking(Command::GroupMembers {
+            conversation_id: cb.id
+        })
+        .is_err()
+    );
+
+    // Боб пишет: Кэрол получает пересылкой через Алису, у Боба — «доставлено» от обоих.
+    let mb = send(&b, gb.id, "привет, все");
+    let incoming = |d: &EventData, conv: i64, who: &str, text: &str| matches!(d, EventData::MessageAdded(m) if m.conversation_id == conv && m.sender == who && m.text == text);
+    wait_until(&mut ea, |d| incoming(d, ga.id, "Боб", "привет, все"));
+    wait_until(&mut ec, |d| incoming(d, gc.id, "Боб", "привет, все"));
+    wait_until(
+        &mut eb,
+        |d| matches!(d, EventData::MessageUpdated(m) if m.id == mb.id && acked(m)),
+    );
+    assert_eq!(history(&a, ga.id).len(), 1);
+    send(&c, gc.id, "и я тут");
+    wait_until(&mut eb, |d| incoming(d, gb.id, "Кэрол", "и я тут"));
+    wait_until(&mut ea, |d| incoming(d, ga.id, "Кэрол", "и я тут"));
+
+    // Правка и удаление Алисы — у всех.
+    let ma = send(&a, ga.id, "встреча в 5");
+    wait_until(&mut eb, |d| incoming(d, gb.id, "Алиса", "встреча в 5"));
+    wait_until(&mut ec, |d| incoming(d, gc.id, "Алиса", "встреча в 5"));
+    a.call_blocking(Command::EditMessage {
+        id: ma.id,
+        text: "встреча в 6".into(),
+    })
+    .unwrap();
+    let edited = |d: &EventData, conv: i64| matches!(d, EventData::MessageUpdated(m) if m.conversation_id == conv && m.text == "встреча в 6");
+    wait_until(&mut eb, |d| edited(d, gb.id));
+    wait_until(&mut ec, |d| edited(d, gc.id));
+    a.call_blocking(Command::DeleteMessage { id: ma.id })
+        .unwrap();
+    wait_until(&mut eb, |d| matches!(d, EventData::MessageDeleted { .. }));
+    wait_until(&mut ec, |d| matches!(d, EventData::MessageDeleted { .. }));
+    assert!(
+        history(&b, gb.id).iter().all(|m| m.text != "встреча в 6"),
+        "удаление дошло"
+    );
+
+    // Кэрол пропала: Алиса пишет дважды — «отправлено», не «доставлено».
+    drop(c);
+    wait_until(&mut ea, |d| online(d, mine("Кэрол"), false));
+    let (m1, m2) = (send(&a, ga.id, "раз"), send(&a, ga.id, "два"));
+    assert_eq!(state(&a, ga.id, m1.id), Some(OutboxState::SentToPeer));
+    // Кэрол вернулась: коммиты и недоставленное — ей, квитанции — Алисе.
+    let c = open_in(&dir, "c.db", 3);
+    let mut ec = c.subscribe();
+    listening(&c);
+    c.call_blocking(Command::Reconnect {
+        conversation_id: cc.id,
+    })
+    .unwrap();
+    wait_until(&mut ec, |d| incoming(d, gc.id, "Алиса", "раз"));
+    wait_until(&mut ec, |d| incoming(d, gc.id, "Алиса", "два"));
+    for id in [m1.id, m2.id] {
+        wait_until(
+            &mut ea,
+            |d| matches!(d, EventData::MessageUpdated(m) if m.id == id && acked(m)),
+        );
+    }
+
+    // Кэрол уходит: у Алисы и Боба — двое, и группа ещё работает.
+    c.call_blocking(Command::DeleteChat {
+        conversation_id: gc.id,
+    })
+    .unwrap();
+    wait_members(&a, ga.id, 2);
+    wait_members(&b, gb.id, 2);
+    assert!(
+        c.call_blocking(Command::GroupMembers {
+            conversation_id: gc.id
+        })
+        .is_err()
+    );
+    let after = send(&a, ga.id, "двоим");
+    wait_until(&mut eb, |d| incoming(d, gb.id, "Алиса", "двоим"));
+    wait_until(
+        &mut ea,
+        |d| matches!(d, EventData::MessageUpdated(m) if m.id == after.id && acked(m)),
+    );
+
+    // И возвращается по приглашению: состав — трое опять, Боб видит её сообщение.
+    a.call_blocking(Command::GroupAdd {
+        conversation_id: ga.id,
+        members: vec![mine("Кэрол")],
+    })
+    .unwrap();
+    let gc = group_chat(&mut ec, "Пятница");
+    for (e, id) in [(&a, ga.id), (&b, gb.id), (&c, gc.id)] {
+        wait_members(e, id, 3);
+    }
+    send(&c, gc.id, "снова здесь");
+    wait_until(&mut eb, |d| incoming(d, gb.id, "Кэрол", "снова здесь"));
+    wait_until(&mut ea, |d| incoming(d, ga.id, "Кэрол", "снова здесь"));
 }

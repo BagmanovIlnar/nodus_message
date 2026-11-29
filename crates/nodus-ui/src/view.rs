@@ -97,7 +97,10 @@ pub fn view(app: &App) -> El<'_> {
     let overlay = match (app.menu, app.chat_menu) {
         (Some(menu), _) => menu_overlay(app, menu),
         (None, Some(menu)) => chat_menu_overlay(app, menu),
+        (None, None) if app.viewer.is_some() => viewer_overlay(app),
         (None, None) if app.forward.is_some() => forward_overlay(app),
+        (None, None) if app.group_dialog.is_some() => group_dialog_overlay(app),
+        (None, None) if app.group_info.is_some() => group_info_overlay(app),
         (None, None) if app.dialog.is_some() => dialog_overlay(app),
         (None, None) if app.settings.is_some() => settings_overlay(app),
         (None, None) if app.contact.is_some() => contact_overlay(app),
@@ -252,8 +255,26 @@ fn chat_menu_overlay<'a>(app: &'a App, menu: Menu) -> El<'a> {
             Message::ChatRedial(chat.id),
         ));
     }
+    if chat.core && chat.group {
+        items.push(menu_item("Участники", p, Message::GroupInfo(chat.id)));
+        items.push(menu_item(
+            "Добавить участников",
+            p,
+            Message::GroupAdd(chat.id),
+        ));
+    } else if chat.core && chat.trust.is_some() && chat.id != SAVED_ID {
+        items.push(menu_item("Создать группу", p, Message::GroupNew));
+    }
     if chat.id != SAVED_ID {
-        items.push(menu_item("Удалить чат", p, Message::ChatDelete(chat.id)));
+        items.push(menu_item(
+            if chat.group {
+                "Покинуть группу"
+            } else {
+                "Удалить чат"
+            },
+            p,
+            Message::ChatDelete(chat.id),
+        ));
     }
     menu_card(app, menu.at, items)
 }
@@ -581,8 +602,204 @@ fn forward_overlay<'a>(app: &'a App) -> El<'a> {
     Stack::with_children(vec![veil(Message::Escape, true), card]).into()
 }
 
+/// «Новая группа» / «Добавить в группу»: название и кого берём — личные чаты
+/// с установленным доверием; ядро требует, чтобы все были в сети.
+fn group_dialog_overlay<'a>(app: &'a App) -> El<'a> {
+    let p = app.palette();
+    let d = app.group_dialog.as_ref().expect("окно открыто");
+    let adding = d.add_to.is_some();
+    let mut rows: Vec<El<'a>> = app
+        .chats
+        .iter()
+        .filter(|c| c.core && !c.group && c.trust.is_some() && !c.request && Some(c.id) != d.add_to)
+        .map(|c| {
+            let on = d.picked.contains(&c.id);
+            let mark = text(if on { "✓" } else { "○" }).size(14.0).color(if on {
+                p.accent
+            } else {
+                p.window_sub_fg
+            });
+            let status = if c.status == "в сети" {
+                "в сети"
+            } else {
+                "не в сети"
+            };
+            button(
+                row![
+                    mark,
+                    avatar(c.id as u32, &c.title, p, 30.0),
+                    text(c.title.as_str()).size(13.0).color(p.window_fg),
+                    space::horizontal(),
+                    text(status).size(11.0).color(p.window_sub_fg),
+                ]
+                .spacing(10.0)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .padding([5.0, 8.0])
+            .style(theme::flat_button(p))
+            .on_press(Message::GroupToggle(c.id))
+            .into()
+        })
+        .collect();
+    if rows.is_empty() {
+        rows.push(
+            text("Нет личных чатов с установленным доверием — сначала обменяйтесь приглашениями")
+                .size(13.0)
+                .color(p.window_sub_fg)
+                .into(),
+        );
+    }
+    let title = text(if adding {
+        "Добавить в группу"
+    } else {
+        "Новая группа"
+    })
+    .font(theme::SEMIBOLD)
+    .size(16.0)
+    .color(p.window_bold_fg);
+    let mut list = column![].spacing(8.0);
+    list = list.push(title);
+    if !adding {
+        list = list.push(
+            text_input("Название группы", &d.name)
+                .on_input(Message::GroupName)
+                .size(13.0)
+                .padding(pad(8.0, 10.0, 8.0, 10.0))
+                .style(move |_, status| field_style(p)(status)),
+        );
+    }
+    list = list
+        .push(sheet_label("Кого добавить — те, кто сейчас в сети", p))
+        .push(
+            container(
+                scrollable(Column::with_children(rows).spacing(2.0))
+                    .height(260.0)
+                    .width(Length::Fill),
+            )
+            .style(move |_| theme::surface(p.window_bg_over, 6.0)),
+        )
+        .push(row![
+            sheet_button(
+                if adding {
+                    "Добавить"
+                } else {
+                    "Создать"
+                },
+                p,
+                Message::GroupCreate
+            ),
+            sheet_button("Отмена", p, Message::Escape),
+        ]);
+    let card = container(list.width(320.0))
+        .padding(16.0)
+        .style(move |_| theme::surface(p.window_bg, 8.0));
+    let card: El<'a> = container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center(Length::Fill)
+        .align_x(Alignment::Center)
+        .into();
+    Stack::with_children(vec![veil(Message::Escape, true), card]).into()
+}
+
+/// «Участники»: кто в группе по MLS, добавить, покинуть.
+fn group_info_overlay<'a>(app: &'a App) -> El<'a> {
+    let p = app.palette();
+    let id = app.group_info.expect("открыто");
+    let rows: Vec<El<'a>> = app
+        .members
+        .get(&id)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|n| text(n).size(13.0).color(p.window_fg).into())
+        .collect();
+    let list = column![
+        text("Участники")
+            .font(theme::SEMIBOLD)
+            .size(16.0)
+            .color(p.window_bold_fg),
+        container(
+            scrollable(Column::with_children(rows).spacing(8.0))
+                .height(240.0)
+                .width(Length::Fill),
+        )
+        .padding(10.0)
+        .style(move |_| theme::surface(p.window_bg_over, 6.0)),
+        row![
+            sheet_button("Добавить участников", p, Message::GroupAdd(id)),
+            sheet_button("Покинуть группу", p, Message::ChatDelete(id)),
+            sheet_button("Закрыть", p, Message::Escape),
+        ]
+        .spacing(6.0),
+    ]
+    .width(320.0)
+    .spacing(8.0);
+    let card = container(list)
+        .padding(16.0)
+        .style(move |_| theme::surface(p.window_bg, 8.0));
+    let card: El<'a> = container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center(Length::Fill)
+        .align_x(Alignment::Center)
+        .into();
+    Stack::with_children(vec![veil(Message::Escape, true), card]).into()
+}
+
 /// «Информация о контакте» поверх всего: кто это, код безопасности, доверие,
 /// блокировка, удаление (baseline: «проверка ключа» — сравнением кода).
+/// Просмотрщик картинки: тёмный фон на всё окно, клик по картинке или Esc
+/// закрывают, внизу подпись и «Сохранить как…».
+fn viewer_overlay<'a>(app: &'a App) -> El<'a> {
+    let p = app.palette();
+    let v = app.viewer.as_ref().expect("просмотрщик открыт");
+    let caption = if v.caption.trim().is_empty() {
+        "Картинка".to_owned()
+    } else {
+        v.caption.clone()
+    };
+    let bar: El<'a> = row![
+        text(caption).size(14.0).color(Color::WHITE),
+        space::horizontal(),
+        button(text("Сохранить как…").size(13.0).color(p.window_bold_fg))
+            .padding([4.0, 10.0])
+            .style(theme::flat_button(p))
+            .on_press(Message::FileSave(v.id)),
+    ]
+    .spacing(8.0)
+    .align_y(Alignment::Center)
+    .into();
+    let content: El<'a> = column![
+        image(v.handle.clone())
+            .content_fit(ContentFit::Contain)
+            .width(Length::Fill)
+            .height(Length::Fill),
+        bar,
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .padding(16.0)
+    .into();
+    let back: El<'a> = container(space::Space::new().width(Length::Fill).height(Length::Fill))
+        .style(|_: &iced::Theme| container::Style {
+            background: Some(Background::Color(Color {
+                r: 0.05,
+                g: 0.05,
+                b: 0.06,
+                a: 1.0,
+            })),
+            ..container::Style::default()
+        })
+        .into();
+    let back = mouse_area(back)
+        .on_press(Message::ViewerClose)
+        .on_right_press(Message::ViewerClose);
+    Stack::with_children(vec![back.into(), content]).into()
+}
+
 fn contact_overlay<'a>(app: &'a App) -> El<'a> {
     let p = app.palette();
     let info = app.contact.as_ref().expect("контакт открыт");
@@ -907,6 +1124,7 @@ fn list_header(p: Palette, with_menu: bool) -> El<'static> {
             .size(15.0)
             .color(p.window_bold_fg),
         space::horizontal().width(Length::Fill),
+        icon_button(USERS, p, Message::GroupNew),
         icon_button(PENCIL, p, Message::NewChat),
     ]
     .height(52.0)
@@ -1008,7 +1226,9 @@ fn chat_row<'a>(app: &'a App, i: usize, chat: &'a Chat) -> El<'a> {
     } else {
         on(p.row_date)
     };
-    let preview_color = if chat.draft.is_some() {
+    let preview_color = if app.typing_now(chat.id) {
+        p.accent
+    } else if chat.draft.is_some() {
         on(p.draft_fg)
     } else {
         on(p.window_sub_fg)
@@ -1034,6 +1254,8 @@ fn chat_row<'a>(app: &'a App, i: usize, chat: &'a Chat) -> El<'a> {
     let mut preview_row = row![
         text(if chat.request {
             String::new()
+        } else if app.typing_now(chat.id) {
+            "печатает…".to_owned()
         } else {
             chat.preview()
         })
@@ -1195,8 +1417,17 @@ fn chat_header<'a>(app: &'a App, narrow: bool) -> El<'a> {
     let p = app.palette();
     let chat = &app.chats[app.selected];
     let online = chat.status == "в сети";
-    let status_color = if online { p.accent } else { p.window_sub_fg };
-    let status = chat.status.clone();
+    let typing = app.typing_now(chat.id);
+    let status_color = if online || typing {
+        p.accent
+    } else {
+        p.window_sub_fg
+    };
+    let status = if typing {
+        "печатает…".to_owned()
+    } else {
+        chat.status.clone()
+    };
     // Личный чат из базы: в статусе — откуда известны ключи собеседника.
     let trust = chat
         .trust
@@ -1743,7 +1974,7 @@ fn attachment(m: &Msg, thumb: Option<iced::widget::image::Handle>, p: Palette) -
         )
         .padding(0.0)
         .style(theme::flat_button(p))
-        .on_press(Message::FileSave(m.id))
+        .on_press(Message::FileOpen(m.id))
         .into();
     }
     file_card(m, p)
@@ -1802,7 +2033,14 @@ fn file_card(m: &Msg, p: Palette) -> El<'static> {
             .align_x(Alignment::Center)
             .align_y(Vertical::Center)
             .style(move |_| theme::surface(tint, 22.0)),
-        column![text(a.name.clone()).size(13.0).color(p.link_fg), second].spacing(1.0),
+        column![
+            button(text(a.name.clone()).size(13.0).color(p.link_fg))
+                .padding(0)
+                .style(theme::flat_button(p))
+                .on_press(Message::FileOpen(m.id)),
+            second
+        ]
+        .spacing(1.0),
         space::horizontal().width(Length::Fill),
         action,
     ]

@@ -3,7 +3,8 @@
 //! широковещательно. Входящие кадры и обрывы соединений приходят в тот же поток,
 //! поэтому состояние MLS и базы никем не разделяется.
 
-use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::aead::generic_array::GenericArray;
+use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -84,6 +85,22 @@ fn trace(s: impl std::fmt::Display) {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     ListConversations,
+    /// Новая группа из личных чатов `members` — все в сети: состав и ключи по MLS,
+    /// Welcome каждому по его соединению. Чат появляется событием; не вышло —
+    /// ошибка в ответе.
+    CreateGroup {
+        name: String,
+        members: Vec<i64>,
+    },
+    /// Добавить в группу личные чаты `members` (все в сети).
+    GroupAdd {
+        conversation_id: i64,
+        members: Vec<i64>,
+    },
+    /// Имена участников группы.
+    GroupMembers {
+        conversation_id: i64,
+    },
     /// `before` — id, с которого начинаются более старые (подгрузка при прокрутке).
     LoadMessages {
         conversation_id: i64,
@@ -197,6 +214,10 @@ pub enum Command {
     RetryFile {
         id: i64,
     },
+    /// Мы печатаем — собеседнику показать «печатает…».
+    Typing {
+        conversation_id: i64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -215,6 +236,7 @@ pub enum Reply {
     Identity(crate::identity::IdentityInfo),
     Invite(String),
     Contact(ContactInfo),
+    Members(Vec<String>),
     File(Vec<u8>),
 }
 
@@ -245,6 +267,10 @@ pub enum EventData {
     Failed(String),
     /// Достойное внимания, но не ошибка (у контакта другое устройство).
     Notice(String),
+    /// Собеседник печатает в чате; гаснет через несколько секунд самих событий.
+    Typing {
+        conversation_id: i64,
+    },
 }
 
 /// То, что попадает в поток движка.
@@ -290,7 +316,7 @@ struct Handle {
 }
 
 /// Лимит одного вложения и окно, которым оно качается по проводу.
-const MAX_FILE: u64 = 50 * 1024 * 1024;
+const MAX_FILE: u64 = 100 * 1024 * 1024;
 const FILE_WINDOW: u64 = 512 * 1024;
 
 /// Сколько раз подряд собеседник может промолчать после отправки, прежде чем
@@ -410,6 +436,9 @@ fn run(
         files,
         file_prefix,
         pulling: HashSet::new(),
+        pending_group: None,
+        seen: HashSet::new(),
+        seen_order: Default::default(),
     };
     let mut next_event_id = 1u64;
     let mut emit = |data: EventData| {
@@ -506,7 +535,7 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
                 }
             };
             return match file {
-                Some((name, bytes)) => c.send_file(to, name, &bytes, &m.text, emit),
+                Some((name, bytes)) => c.send_file(to, name, bytes, &m.text, emit),
                 None => c.send_message(to, &m.text, None, from.as_deref(), emit),
             }
             .map(Reply::Sent);
@@ -543,7 +572,7 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
             let plain =
                 std::fs::read(&path).map_err(|e| net_err(format!("{}: {e}", path.display())))?;
             return c
-                .send_file(conversation_id, name, &plain, &text, emit)
+                .send_file(conversation_id, name, plain, &text, emit)
                 .map(Reply::Sent);
         }
         Command::ReadFile { id } => {
@@ -560,7 +589,7 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
             if let Some(conv) = storage::conversation(&conn, m.conversation_id)?
                 && let Some(conn_id) = conv.peer_aid.as_ref().and_then(|aid| c.conn_for(aid))
             {
-                c.pull_files(&conv, conn_id)?;
+                c.pull_files(&conv, conn_id, None)?;
             }
             emit(EventData::MessageUpdated(
                 storage::message(&conn, id)?.unwrap_or(m),
@@ -601,6 +630,13 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
             if conversation_id <= 1 {
                 return Err(Error::Invalid("«Избранное» не удаляется".into()));
             }
+            // Группу покидаем: коммит остальным, состояние группы стирается.
+            if let Some(g) = storage::conversation(&conn, conversation_id)?
+                .filter(|g| g.kind.is_group() && g.is_secured())
+                && let Err(e) = c.leave_group(&g, emit)
+            {
+                trace(format!("покинуть группу не вышло: {e}"));
+            }
             // ponytail: состояние MLS группы собеседника остаётся в базе до
             // чистки M2; новое знакомство создаёт новую группу.
             for id in storage::messages_with_files(&conn, conversation_id)? {
@@ -633,6 +669,41 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
             Reply::Invite(crate::identity::invite_link(&conn, &c.name(), &addresses)?)
         }
         Command::Contact { conversation_id } => Reply::Contact(c.contact(conversation_id)?),
+        Command::GroupMembers { conversation_id } => {
+            if !storage::conversation(&conn, conversation_id)?.is_some_and(|g| g.kind.is_group()) {
+                return Err(Error::Invalid("это не группа".into()));
+            }
+            Reply::Members(
+                storage::members(&conn, conversation_id)?
+                    .into_iter()
+                    .map(|(aid, name)| {
+                        if aid == c.mls.aid {
+                            format!("{} (вы)", c.name())
+                        } else {
+                            name
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        Command::CreateGroup { name, members } => {
+            let name = name.trim();
+            if name.is_empty() || name.chars().count() > 64 {
+                return Err(Error::Invalid("название группы — от 1 до 64 знаков".into()));
+            }
+            c.collect_key_packages(name.to_owned(), None, members)?;
+            Reply::Ok
+        }
+        Command::GroupAdd {
+            conversation_id,
+            members,
+        } => {
+            let g = storage::conversation(&conn, conversation_id)?
+                .filter(|g| g.kind.is_group() && g.is_secured())
+                .ok_or_else(|| Error::NotFound(format!("группа {conversation_id}")))?;
+            c.collect_key_packages(g.title, Some(g.id), members)?;
+            Reply::Ok
+        }
         Command::ConfirmSafetyCode { conversation_id } => {
             storage::set_trust(&conn, conversation_id, Trust::Confirmed)?;
             c.touch(conversation_id, emit)?
@@ -677,8 +748,21 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
         }
         Command::MarkRead { conversation_id } => {
             let conv = storage::mark_read(&conn, conversation_id)?;
+            if conv.kind.is_group() {
+                // В группе «прочитано» — каждому отправителю внутри MLS.
+                c.group_read_receipts(&conv, emit)?;
+            } else if let Some(up_to) = storage::remote_id(&conn, conv.read_up_to)? {
+                // Квитанция «прочитано»: номер его последнего прочитанного сообщения у него.
+                c.send_to(&conv, Frame::Read { up_to })?;
+            }
             emit(EventData::ConversationUpdated(conv.clone()));
             Reply::Conversation(conv)
+        }
+        Command::Typing { conversation_id } => {
+            if let Some(conv) = storage::conversation(&conn, conversation_id)? {
+                c.send_to(&conv, Frame::Typing)?;
+            }
+            Reply::Ok
         }
         Command::RetryMessage { id } => {
             let m = storage::message(&conn, id)?
@@ -767,6 +851,22 @@ struct Core {
     file_prefix: String,
     /// Вложения, по которым уже отправлен запрос окна (один в полёте на файл).
     pulling: HashSet<i64>,
+    /// Группа, по которой собираются KeyPackage участников.
+    pending_group: Option<PendingGroup>,
+    /// Шифротексты групп, уже разобранные: копии, пришедшие пересылкой по другим
+    /// путям, отбрасываются до расшифровки (OpenMLS не прощает повтора).
+    seen: HashSet<[u8; 32]>,
+    seen_order: std::collections::VecDeque<[u8; 32]>,
+}
+
+/// Собираем KeyPackage для состава: новая группа или добавление в `group`.
+struct PendingGroup {
+    name: String,
+    group: Option<i64>,
+    /// Личные чаты участников: `(чат, его AID)`.
+    members: Vec<(i64, Vec<u8>)>,
+    /// Что уже пришло: `(AID, KeyPackage, креденшел)`.
+    kps: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,
 }
 
 /// Движок останавливается — соединения закрываются целиком (и со стороны
@@ -1072,6 +1172,11 @@ impl Core {
                 "frame:FileData",
                 format!(" (offset = {offset}, {} Б)", data.len()),
             ),
+            Frame::Typing => ("frame:Typing", String::new()),
+            Frame::Read { up_to } => ("frame:Read", format!(" (до {up_to})")),
+            Frame::GroupKeyPackageAsk => ("frame:GroupKeyPackageAsk", String::new()),
+            Frame::GroupKeyPackage { .. } => ("frame:GroupKeyPackage", String::new()),
+            Frame::GroupWelcome { name, .. } => ("frame:GroupWelcome", format!(" («{name}»)")),
         };
         trace(format!(
             "соединение {conn_id}: кадр {}{fresh}",
@@ -1269,11 +1374,52 @@ impl Core {
                 }
             }
             Frame::Mls(wire) => {
-                let Some((group, app)) = self.mls.decrypt(&wire)? else {
+                // Не разобралось — не повод рвать соединение: в группе это
+                // уже применённый коммит или опоздавшее сообщение прошлой эпохи
+                // (отправитель повторит его в текущей), в личном чате — мусор.
+                let Ok((group, from, app, commit)) = self.mls.decrypt(&wire) else {
+                    trace("сообщение MLS не разобрано");
                     return Ok(());
                 };
-                let conv = storage::conversation_by_group(&self.conn, group.as_slice())?
-                    .ok_or_else(|| Error::Net("сообщение из неизвестной группы".into()))?;
+                let Some(conv) = storage::conversation_by_group(&self.conn, group.as_slice())?
+                else {
+                    trace("сообщение из неизвестной группы");
+                    return Ok(());
+                };
+                let group_chat = conv.kind.is_group();
+                let sender_aid = group_chat.then_some(from.as_slice());
+                if group_chat {
+                    // Каждый участник пересылает остальным: копии по другим путям
+                    // отбрасываем до расшифровки.
+                    if !self.remember(Sha256::digest(&wire).into()) {
+                        return Ok(());
+                    }
+                    if !storage::members(&self.conn, conv.id)?
+                        .iter()
+                        .any(|(a, _)| a == &from)
+                    {
+                        trace("сообщение группы не от участника");
+                        return Ok(());
+                    }
+                    if commit {
+                        // Коммит дошёл: состав по MLS, коммит — для опоздавших.
+                        storage::add_commit(&self.conn, conv.id, &wire)?;
+                        self.sync_members(&conv, &group)?;
+                        emit(EventData::ConversationUpdated(conv.clone()));
+                    }
+                    self.forward(&conv, &wire, Some(conn_id), emit);
+                } else if conv.peer_aid.as_deref() != Some(from.as_slice()) {
+                    trace("сообщение не от собеседника чата");
+                    return Ok(());
+                }
+                let Some(app) = app else {
+                    return Ok(());
+                };
+                let sender = if group_chat {
+                    storage::member_name(&self.conn, conv.id, &from)?
+                } else {
+                    conv.title.clone()
+                };
                 match app {
                     App::Text {
                         id,
@@ -1285,19 +1431,19 @@ impl Core {
                         let m = storage::insert_incoming(
                             &self.conn,
                             conv.id,
-                            &conv.title,
+                            &sender,
                             self.now(),
                             &text,
                             id,
                             edited,
                             forwarded_from.as_deref(),
                             None,
+                            sender_aid,
                         )?;
                         self.hit("recv:stored");
                         // Квитанция нужна и на повтор: без неё отправитель не остановится.
                         if !self.hit("recv:ack") {
-                            let ack = self.mls.encrypt(&group, &App::Ack { id })?;
-                            self.send(conn_id, Frame::Mls(ack))?;
+                            self.ack_frame(&conv, &from, id, false, conn_id, emit)?;
                         }
                         match m {
                             storage::Received::Added(m) => emit(EventData::MessageAdded(m)),
@@ -1306,7 +1452,9 @@ impl Core {
                         }
                     }
                     App::Edit { id, text } => {
-                        if let Some(m) = storage::edit_remote(&self.conn, conv.id, id, &text)? {
+                        if let Some(m) =
+                            storage::edit_remote(&self.conn, conv.id, id, &text, sender_aid)?
+                        {
                             emit(EventData::MessageUpdated(m));
                         }
                     }
@@ -1333,19 +1481,19 @@ impl Core {
                         let received = storage::insert_incoming(
                             &self.conn,
                             conv.id,
-                            &conv.title,
+                            &sender,
                             self.now(),
                             &text,
                             id,
                             false,
                             None,
                             Some(&attachment),
+                            sender_aid,
                         )?;
                         self.hit("recv:stored");
                         // Квитанция нужна и на повтор: без неё отправитель не остановится.
                         if !self.hit("recv:ack") {
-                            let ack = self.mls.encrypt(&group, &App::Ack { id })?;
-                            self.send(conn_id, Frame::Mls(ack))?;
+                            self.ack_frame(&conv, &from, id, false, conn_id, emit)?;
                         }
                         match received {
                             storage::Received::Added(m) => {
@@ -1360,11 +1508,15 @@ impl Core {
                             storage::Received::Edited(m) => emit(EventData::MessageUpdated(m)),
                             storage::Received::Duplicate => {}
                         }
-                        // Карточка уже у собеседника — качаем сам файл (или дочитываем).
-                        self.pull_files(&conv, conn_id)?;
+                        // Карточка уже у нас — качаем сам файл у отправителя (или дочитываем).
+                        if let Some(c) = self.conn_for(&from) {
+                            self.pull_files(&conv, c, sender_aid)?;
+                        }
                     }
                     App::Delete { id } => {
-                        if let Some(mid) = storage::delete_remote(&self.conn, conv.id, id)? {
+                        if let Some(mid) =
+                            storage::delete_remote(&self.conn, conv.id, id, sender_aid)?
+                        {
                             self.forget_file(mid);
                             emit(EventData::MessageDeleted {
                                 conversation_id: conv.id,
@@ -1374,9 +1526,27 @@ impl Core {
                         }
                     }
                     App::Ack { id } => {
-                        if !self.hit("ack:received") {
+                        if !group_chat && !self.hit("ack:received") {
                             self.acked(id, emit)?;
                         }
+                    }
+                    App::GroupAck { to, id, read } => {
+                        if to == self.mls.aid {
+                            self.receipt(id, &from, read, emit)?;
+                        }
+                    }
+                    App::Leave => self.remove_member(&conv, &group, &from, emit)?,
+                    App::Roster(names) => {
+                        // Имена — только для тех, кто уже в составе; пустые не трогаем.
+                        let mut all = storage::members(&self.conn, conv.id)?;
+                        for (aid, name) in names {
+                            if let Some((_, known)) = all.iter_mut().find(|(a, _)| *a == aid)
+                                && !name.is_empty()
+                            {
+                                *known = name;
+                            }
+                        }
+                        storage::set_members(&self.conn, conv.id, &all)?;
                     }
                     App::Ping { n } => {
                         // Расшифровал — значит, в группе. Ответ — первым: по нему звонивший
@@ -1395,10 +1565,102 @@ impl Core {
                     }
                 }
             }
+            // Проверенное соединение: свежий KeyPackage для состава группы.
+            Frame::GroupKeyPackageAsk => {
+                if self.conv_of(conn_id)?.is_some() {
+                    let (kp, credential) = (self.mls.key_package()?, self.mls.credential_bytes());
+                    self.send(conn_id, Frame::GroupKeyPackage { kp, credential })?;
+                }
+            }
+            Frame::GroupKeyPackage { kp, credential } => {
+                let Some(aid) = self.conv_of(conn_id)?.and_then(|c| c.peer_aid) else {
+                    return Ok(());
+                };
+                let Some(mut p) = self.pending_group.take() else {
+                    return Ok(());
+                };
+                if p.members.iter().any(|(_, a)| a == &aid) && p.kps.iter().all(|(a, ..)| a != &aid)
+                {
+                    p.kps.push((aid, kp, credential));
+                }
+                if p.kps.len() == p.members.len() {
+                    if let Err(e) = self.finish_group(p, emit) {
+                        emit(EventData::Failed(format!("Группа не собралась: {e}")));
+                    }
+                } else {
+                    self.pending_group = Some(p);
+                }
+            }
+            // Нас добавили в группу. Позвавший — собеседник этого соединения;
+            // его лист в группе обязан быть подписан его ключом устройства.
+            Frame::GroupWelcome {
+                group: _,
+                name,
+                welcome: welcome_wire,
+                mut members,
+                credential,
+            } => {
+                let Some(dm) = self.conv_of(conn_id)? else {
+                    return Ok(());
+                };
+                let peer = dm
+                    .peer_aid
+                    .clone()
+                    .ok_or_else(|| Error::Net("корневой ключ позвавшего неизвестен".into()))?;
+                let root = dm
+                    .peer_root
+                    .clone()
+                    .ok_or_else(|| Error::Net("корневой ключ позвавшего неизвестен".into()))?;
+                let credential = self.check_peer(&peer, &root, &credential)?;
+                let incoming = MlsMessageIn::tls_deserialize(&mut &welcome_wire[..])
+                    .map_err(|e| Error::Net(format!("чужой Welcome: {e}")))?;
+                let MlsMessageBodyIn::Welcome(welcome) = incoming.extract() else {
+                    return Err(Error::Net("ожидался Welcome".into()));
+                };
+                let group = self.mls.join(&welcome, &credential)?;
+                let roster = self.mls.aids(&group)?;
+                if !roster.iter().any(|a| a == &peer) {
+                    self.mls.forget(&group)?;
+                    return Err(Error::Net("в группе нет позвавшего".into()));
+                }
+                members.push((self.mls.aid.clone(), self.name()));
+                // Участники MLS, которых позвавший не назвал, — без имени.
+                for a in &roster {
+                    if !members.iter().any(|(x, _)| x == a) {
+                        members.push((a.clone(), String::new()));
+                    }
+                }
+                let name = storage::clean_name(&name);
+                let conv = storage::create_group(
+                    &self.conn,
+                    &name,
+                    group.as_slice(),
+                    &members,
+                    self.now(),
+                )?;
+                self.hit("handshake:group");
+                self.own_group(&group, &conv);
+                emit(EventData::ConversationUpdated(conv));
+            }
             // Просьба прислать окно нашего файла и само окно — без MLS: ключ уже внутри.
             Frame::FileAsk { id, offset } => self.file_window_out(conn_id, id, offset)?,
             Frame::FileData { id, offset, data } => {
                 self.file_window(conn_id, id, offset, &data, emit)?
+            }
+            // «Печатает…» и «прочитано»: служебные кадры, только от проверенного соединения.
+            Frame::Typing => {
+                if let Some(conv) = self.conv_of(conn_id)? {
+                    emit(EventData::Typing {
+                        conversation_id: conv.id,
+                    });
+                }
+            }
+            Frame::Read { up_to } => {
+                if let Some(conv) = self.conv_of(conn_id)? {
+                    for m in storage::mark_read_by_peer(&self.conn, conv.id, up_to)? {
+                        emit(EventData::MessageUpdated(m));
+                    }
+                }
             }
         }
         Ok(())
@@ -1429,7 +1691,12 @@ impl Core {
             return Ok(());
         };
         let total = f.len + storage::TAG_LEN;
-        if m.conversation_id != conv.id || !m.out() || offset >= total {
+        // Своё сообщение — этого чата или общей группы (участник группы просит
+        // у отправителя файл, карточка которого приехала по группе).
+        let shared_group = storage::members(&self.conn, m.conversation_id)?
+            .iter()
+            .any(|(a, _)| a == &peer);
+        if (m.conversation_id != conv.id && !shared_group) || !m.out() || offset >= total {
             return Ok(());
         }
         let mut data = vec![0u8; FILE_WINDOW.min(total - offset) as usize];
@@ -1523,23 +1790,26 @@ impl Core {
 
     /// Расшифровать локальную копию и сверить хэш: чужой или битый файл не покажем.
     fn open_file(&self, message_id: i64, f: &storage::FileMeta) -> Result<Vec<u8>> {
-        let wire = std::fs::read(self.file_path(message_id))?;
+        // Расшифровка на месте: 100 МиБ — это 100 МиБ, а не дважды.
+        let mut wire = std::fs::read(self.file_path(message_id))?;
         if wire.len() as u64 != f.len + storage::TAG_LEN {
             return Err(Error::Invalid("файл скачан не полностью".into()));
         }
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&f.key));
-        let plain = cipher
-            .decrypt(Nonce::from_slice(&f.nonce), wire.as_slice())
+        let (body, tag) = wire.split_at_mut(f.len as usize);
+        let tag = GenericArray::clone_from_slice(tag);
+        ChaCha20Poly1305::new(Key::from_slice(&f.key))
+            .decrypt_in_place_detached(Nonce::from_slice(&f.nonce), b"", body, &tag)
             .map_err(|_| Error::Invalid("ключ файла не подошёл".into()))?;
-        if Sha256::digest(&plain).as_slice() != f.sha256.as_slice() {
+        wire.truncate(f.len as usize);
+        if Sha256::digest(&wire).as_slice() != f.sha256.as_slice() {
             return Err(Error::Invalid("хэш файла не сошёлся".into()));
         }
-        Ok(plain)
+        Ok(wire)
     }
 
     /// Незаконченные вложения чата: по одному окну в полёте на файл.
-    fn pull_files(&mut self, conv: &Conversation, conn_id: u64) -> Result<()> {
-        for m in storage::pending_files(&self.conn, conv.id)? {
+    fn pull_files(&mut self, conv: &Conversation, conn_id: u64, from: Option<&[u8]>) -> Result<()> {
+        for m in storage::pending_files(&self.conn, conv.id, from)? {
             if self.pulling.contains(&m.id) {
                 continue;
             }
@@ -1694,6 +1964,27 @@ impl Core {
             .map(|(id, _)| *id)
     }
 
+    /// Служебный кадр собеседнику чата — только по проверенному соединению.
+    fn send_to(&mut self, conv: &Conversation, frame: Frame) -> Result<()> {
+        match conv.peer_aid.as_deref().and_then(|aid| self.conn_for(aid)) {
+            Some(conn_id) => self.send(conn_id, frame),
+            None => Ok(()),
+        }
+    }
+
+    /// Чат проверенного соединения.
+    fn conv_of(&self, conn_id: u64) -> Result<Option<Conversation>> {
+        let Some(peer) = self
+            .conns
+            .get(&conn_id)
+            .filter(|c| c.verified)
+            .and_then(|c| c.peer.clone())
+        else {
+            return Ok(None);
+        };
+        storage::conversation_by_aid(&self.conn, &peer)
+    }
+
     /// Соединение есть, но рукопожатие ещё не дошло до проверки.
     fn conn_pending(&self, aid: &[u8]) -> bool {
         self.conns
@@ -1723,7 +2014,9 @@ impl Core {
             self.online(conv, true, emit);
             self.flush(conv, emit)?;
             // Дочитать вложения, оборванные прошлым соединением.
-            self.pull_files(conv, conn_id)?;
+            self.pull_files(conv, conn_id, None)?;
+            // Общие группы: коммиты и недоставленное — опоздавшему.
+            self.flush_shared_groups(&conv.peer_aid.clone().expect("личный чат"), conn_id, emit)?;
         }
         Ok(())
     }
@@ -1816,7 +2109,7 @@ impl Core {
         &mut self,
         conversation_id: i64,
         name: String,
-        plain: &[u8],
+        mut plain: Vec<u8>,
         text: &str,
         emit: &mut impl FnMut(EventData),
     ) -> Result<Message> {
@@ -1844,11 +2137,24 @@ impl Core {
         let (mut key, mut nonce) = ([0u8; 32], [0u8; 12]);
         getrandom::fill(&mut key).map_err(|e| Error::Invalid(format!("ключ файла: {e}")))?;
         getrandom::fill(&mut nonce).map_err(|e| Error::Invalid(format!("nonce файла: {e}")))?;
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
-        let mut wire = cipher
-            .encrypt(Nonce::from_slice(&nonce), plain)
+        // Фото пересобирается в JPEG, если большое; не вышло — уходит как есть.
+        let mut name = name;
+        match crate::photo::compress(&name, &plain) {
+            Ok(Some((rebuilt_name, rebuilt))) => {
+                name = rebuilt_name;
+                plain = rebuilt;
+            }
+            Ok(None) => {}
+            Err(e) => trace(format!("фото не сжато: {e}")),
+        }
+        // Шифруется на месте в том же буфере: 100 МиБ — это 100 МиБ, а не дважды.
+        let len = plain.len() as u64;
+        let sha256 = Sha256::digest(&plain).to_vec();
+        let tag = ChaCha20Poly1305::new(Key::from_slice(&key))
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce), b"", &mut plain)
             .map_err(|e| Error::Invalid(format!("шифрование файла: {e}")))?;
-        let sha256 = Sha256::digest(plain).to_vec();
+        plain.extend_from_slice(&tag);
+
         let lower = name.to_lowercase();
         let kind = if ["png", "jpg", "jpeg", "gif", "webp", "bmp"]
             .iter()
@@ -1860,7 +2166,7 @@ impl Core {
         };
         let attachment = Attachment {
             name,
-            size: storage::human_len(plain.len() as u64),
+            size: storage::human_len(len),
             kind,
         };
         let tx = self.conn.unchecked_transaction()?;
@@ -1879,20 +2185,20 @@ impl Core {
             &key,
             &nonce,
             &sha256,
-            plain.len() as u64,
+            len,
             // Своё вложение целиком на диске — как шифротекст.
-            (plain.len() as u64 + storage::TAG_LEN) as i64,
+            (len + storage::TAG_LEN) as i64,
         )?;
         if conv.is_secured() {
             storage::set_outbox_state(&tx, m.id, OutboxState::Encrypted)?;
         }
         tx.commit()?;
         let path = self.file_path(m.id);
-        if let Err(e) = std::fs::write(&path, &wire) {
+        if let Err(e) = std::fs::write(&path, &plain) {
             let _ = storage::delete(&self.conn, m.id);
             return Err(e.into());
         }
-        wire.fill(0);
+        plain.fill(0);
         let m = storage::message(&self.conn, m.id)?
             .ok_or_else(|| Error::NotFound(format!("сообщение {}", m.id)))?;
         emit(EventData::MessageAdded(m.clone()));
@@ -1904,13 +2210,20 @@ impl Core {
     }
 
     /// Сообщение записано: по соединению, когда рукопожатие дошло до проверки;
-    /// звонком по адресу — когда собеседник не в сети.
+    /// звонком по адресу — когда собеседник не в сети. В группе — всем, с кем
+    /// соединены (остальные получат пересылкой или при подключении).
     fn dispatch(
         &mut self,
         conv: &Conversation,
         m: &Message,
         emit: &mut impl FnMut(EventData),
     ) -> Result<()> {
+        if conv.kind.is_group() {
+            let wire = self.ciphertext(conv, m)?;
+            self.forward(conv, &wire, None, emit);
+            self.hit("send:written");
+            return self.sent(m.id, emit);
+        }
         match conv.peer_aid.as_ref().and_then(|aid| self.conn_for(aid)) {
             Some(conn_id) => {
                 let wire = self.ciphertext(conv, m)?;
@@ -1985,6 +2298,11 @@ impl Core {
         if let Some(m) = storage::message(&self.conn, m.id)? {
             emit(EventData::MessageUpdated(m));
         }
+        if conv.kind.is_group() {
+            let m = storage::message(&self.conn, m.id)?
+                .ok_or_else(|| Error::NotFound(format!("сообщение {}", m.id)))?;
+            return self.retry_group(&conv, &m, emit);
+        }
         self.flush(&conv, emit)
     }
 
@@ -2016,6 +2334,13 @@ impl Core {
         }
         for (id, conversation_id, attempts) in storage::due_outbox(&self.conn, self.now())? {
             let conv = storage::conversation(&self.conn, conversation_id)?;
+            // Группа не сдаётся: кому не доставлено и кто в сети — тем fresh шифротекст.
+            if let Some(g) = conv.as_ref().filter(|g| g.kind.is_group()) {
+                if let Some(m) = storage::message(&self.conn, id)? {
+                    self.retry_group(g, &m, emit)?;
+                }
+                continue;
+            }
             let Some(conn_id) = conv
                 .as_ref()
                 .and_then(|c| c.peer_aid.as_ref())
@@ -2098,9 +2423,6 @@ impl Core {
         {
             return Ok(());
         }
-        let Some(conn_id) = conv.peer_aid.as_ref().and_then(|aid| self.conn_for(aid)) else {
-            return Ok(());
-        };
         let group = GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default());
         let app = if edit {
             App::Edit {
@@ -2111,8 +2433,373 @@ impl Core {
             App::Delete { id: m.id }
         };
         let wire = self.mls.encrypt(&group, &app)?;
+        if conv.kind.is_group() {
+            self.forward(&conv, &wire, None, emit);
+            return Ok(());
+        }
+        let Some(conn_id) = conv.peer_aid.as_ref().and_then(|aid| self.conn_for(aid)) else {
+            return Ok(());
+        };
         if self.send(conn_id, Frame::Mls(wire)).is_err() {
             self.closed(conn_id, emit);
+        }
+        Ok(())
+    }
+
+    // --- Группы (ADR‑027) --------------------------------------------------------
+
+    /// Спросить свежие KeyPackage у участников; по ответам всех — группа.
+    fn collect_key_packages(
+        &mut self,
+        name: String,
+        group: Option<i64>,
+        members: Vec<i64>,
+    ) -> Result<()> {
+        let mut list = Vec::new();
+        for id in members {
+            let conv = storage::conversation(&self.conn, id)?
+                .ok_or_else(|| Error::NotFound(format!("чат {id}")))?;
+            let aid = conv
+                .peer_aid
+                .clone()
+                .filter(|_| conv.is_secured())
+                .ok_or_else(|| {
+                    Error::Invalid(format!("«{}» — ещё не защищённый чат", conv.title))
+                })?;
+            if list.iter().any(|(_, a)| a == &aid) {
+                continue;
+            }
+            let Some(conn_id) = self.conn_for(&aid) else {
+                return Err(Error::Invalid(format!(
+                    "«{}» не в сети: группа собирается из тех, кто в сети сейчас",
+                    conv.title
+                )));
+            };
+            self.send(conn_id, Frame::GroupKeyPackageAsk)?;
+            list.push((id, aid));
+        }
+        if list.is_empty() {
+            return Err(Error::Invalid("некого добавлять".into()));
+        }
+        self.pending_group = Some(PendingGroup {
+            name,
+            group,
+            members: list,
+            kps: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// Все KeyPackage на руках: группа создана или пополнена, Welcome — новым.
+    fn finish_group(&mut self, p: PendingGroup, emit: &mut impl FnMut(EventData)) -> Result<()> {
+        let me = self.mls.aid.clone();
+        // `(AID, KeyPackage, проверенный креденшел)` — MLS нужны последние два.
+        let mut kps: Vec<(Vec<u8>, Vec<u8>, DeviceCredential)> = Vec::new();
+        let mut names = vec![(me, self.name())];
+        for (aid, kp, credential) in &p.kps {
+            let Some(dm) = storage::conversation_by_aid(&self.conn, aid)? else {
+                continue;
+            };
+            let root = dm
+                .peer_root
+                .clone()
+                .ok_or_else(|| Error::Net("корневой ключ собеседника неизвестен".into()))?;
+            let credential = self.check_peer(aid, &root, credential)?;
+            kps.push((aid.clone(), kp.clone(), credential));
+            names.push((aid.clone(), dm.title.clone()));
+        }
+        if kps.is_empty() {
+            return Err(Error::Invalid("некого добавлять".into()));
+        }
+        let leaves = || {
+            kps.iter()
+                .map(|(_, kp, c)| (kp.clone(), c.clone()))
+                .collect::<Vec<_>>()
+        };
+        // MLS работает с той же базой и своими транзакциями — до нашей, не внутри.
+        let (conv, group, welcome, members, commit) = match p.group {
+            None => {
+                let (group, welcome) = self.mls.create_with(&leaves())?;
+                let conv = storage::create_group(
+                    &self.conn,
+                    &p.name,
+                    group.as_slice(),
+                    &names,
+                    self.now(),
+                )?;
+                (conv, group, welcome, names, None)
+            }
+            Some(id) => {
+                let conv = storage::conversation(&self.conn, id)?
+                    .ok_or_else(|| Error::NotFound(format!("группа {id}")))?;
+                let group = GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default());
+                let (commit, welcome) = self.mls.add(&group, &leaves())?;
+                let tx = self.conn.unchecked_transaction()?;
+                storage::add_commit(&tx, id, &commit)?;
+                let mut all = storage::members(&tx, id)?;
+                for (aid, name) in &names {
+                    if !all.iter().any(|(a, _)| a == aid) {
+                        all.push((aid.clone(), name.clone()));
+                    }
+                }
+                storage::set_members(&tx, id, &all)?;
+                tx.commit()?;
+                (conv, group, welcome, all, Some(commit))
+            }
+        };
+        self.own_group(&group, &conv);
+        let credential = self.mls.credential_bytes();
+        for (aid, ..) in &kps {
+            let _ = self.send_to_aid(
+                aid,
+                Frame::GroupWelcome {
+                    group: group.as_slice().to_vec(),
+                    name: conv.title.clone(),
+                    welcome: welcome.clone(),
+                    members: members.clone(),
+                    credential: credential.clone(),
+                },
+            );
+        }
+        if let Some(commit) = commit {
+            self.forward(&conv, &commit, None, emit);
+            // Новичок получил имена с Welcome; остальным — состав с именами.
+            let wire = self.mls.encrypt(&group, &App::Roster(members.clone()))?;
+            self.forward(&conv, &wire, None, emit);
+        }
+        emit(EventData::ConversationUpdated(conv));
+        Ok(())
+    }
+
+    /// Кадр участнику по его проверленному соединению (если оно есть).
+    fn send_to_aid(&mut self, aid: &[u8], frame: Frame) -> Result<()> {
+        match self.conn_for(aid) {
+            Some(conn_id) => self.send(conn_id, frame),
+            None => Ok(()),
+        }
+    }
+
+    /// Сообщение группы — всем участникам, с кем мы соединены (кроме `except`):
+    /// так группа работает и без прямой связи каждой пары — остальные
+    /// пересылают, а повторы отбрасываются по хэшу шифротекста.
+    fn forward(
+        &mut self,
+        conv: &Conversation,
+        wire: &[u8],
+        except: Option<u64>,
+        emit: &mut impl FnMut(EventData),
+    ) {
+        let frame = Frame::Mls(wire.to_vec());
+        let Ok(members) = storage::members(&self.conn, conv.id) else {
+            return;
+        };
+        let me = self.mls.aid.clone();
+        for (aid, _) in members {
+            if aid == me {
+                continue;
+            }
+            if let Some(c) = self.conn_for(&aid)
+                && Some(c) != except
+                && self.send(c, frame.clone()).is_err()
+            {
+                self.closed(c, emit);
+            }
+        }
+    }
+
+    /// Новый шифротекст (`true`) или уже виденный (`false`).
+    fn remember(&mut self, hash: [u8; 32]) -> bool {
+        if self.seen.contains(&hash) {
+            return false;
+        }
+        self.seen.insert(hash);
+        self.seen_order.push_back(hash);
+        while self.seen_order.len() > 2048 {
+            if let Some(old) = self.seen_order.pop_front() {
+                self.seen.remove(&old);
+            }
+        }
+        true
+    }
+
+    /// Состав группы по MLS: новые AID — «Участник», ушедшие — убрать.
+    fn sync_members(&mut self, conv: &Conversation, group: &GroupId) -> Result<()> {
+        let known = storage::members(&self.conn, conv.id)?;
+        let roster = self.mls.aids(group)?;
+        let names = roster
+            .into_iter()
+            .map(|a| {
+                let name = if a == self.mls.aid {
+                    self.name()
+                } else {
+                    known
+                        .iter()
+                        .find(|(x, _)| x == &a)
+                        .map_or_else(|| "Участник".to_owned(), |(_, n)| n.clone())
+                };
+                (a, name)
+            })
+            .collect::<Vec<_>>();
+        storage::set_members(&self.conn, conv.id, &names)
+    }
+
+    /// Квитанция на сообщение: в группе — внутри MLS всем (`GroupAck`, дойдёт
+    /// пересылкой), в личном чате — тому же соединению.
+    fn ack_frame(
+        &mut self,
+        conv: &Conversation,
+        to: &[u8],
+        id: i64,
+        read: bool,
+        conn_id: u64,
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<()> {
+        let group = GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default());
+        if conv.kind.is_group() {
+            let wire = self.mls.encrypt(
+                &group,
+                &App::GroupAck {
+                    to: to.to_vec(),
+                    id,
+                    read,
+                },
+            )?;
+            self.forward(conv, &wire, None, emit);
+            return Ok(());
+        }
+        let ack = self.mls.encrypt(&group, &App::Ack { id })?;
+        self.send(conn_id, Frame::Mls(ack))
+    }
+
+    /// «Прочитано» в группе: каждому отправителю — внутри MLS, по его номерам.
+    fn group_read_receipts(
+        &mut self,
+        conv: &Conversation,
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<()> {
+        for (aid, id) in storage::read_receipts_due(&self.conn, conv.id, conv.read_up_to)? {
+            self.ack_frame(conv, &aid, id, true, 0, emit)?;
+        }
+        Ok(())
+    }
+
+    /// Квитанция участника на наше сообщение: все получили — «доставлено»,
+    /// все прочитали — «прочитано».
+    fn receipt(
+        &mut self,
+        id: i64,
+        from: &[u8],
+        read: bool,
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<()> {
+        let (delivered, read_by, total) = storage::add_receipt(&self.conn, id, from, read)?;
+        let state = if total > 0 && read_by >= total {
+            Some(OutboxState::Read)
+        } else if total > 0 && delivered >= total {
+            Some(OutboxState::AckedByRecipient)
+        } else {
+            None
+        };
+        if let Some(state) = state
+            && storage::set_outbox_state(&self.conn, id, state)?
+            && let Some(m) = storage::message(&self.conn, id)?
+        {
+            emit(EventData::MessageUpdated(m));
+        }
+        Ok(())
+    }
+
+    /// Срок повтора в группе: кому не доставлено и кто в сети — тем.
+    fn retry_group(
+        &mut self,
+        conv: &Conversation,
+        m: &Message,
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<()> {
+        let me = self.mls.aid.clone();
+        let Ok(pending) = storage::pending_group(&self.conn, conv.id, &me) else {
+            return Ok(());
+        };
+        if let Some((_, lacking)) = pending.iter().find(|(id, _)| *id == m.id) {
+            for aid in lacking {
+                if let Some(c) = self.conn_for(aid)
+                    && self.transmit(conv, m, c).is_err()
+                {
+                    self.closed(c, emit);
+                }
+            }
+        }
+        self.sent(m.id, emit)
+    }
+
+    /// Участник группы подключился (или проверен): коммиты группы — чтобы
+    /// догнать эпоху, затем недоставленное ему и его файлы нам.
+    fn flush_shared_groups(
+        &mut self,
+        peer: &[u8],
+        conn_id: u64,
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<()> {
+        let me = self.mls.aid.clone();
+        for conv in storage::conversations(&self.conn)?
+            .into_iter()
+            .filter(|c| c.kind.is_group() && c.is_secured())
+        {
+            if !storage::members(&self.conn, conv.id)?
+                .iter()
+                .any(|(a, _)| a == peer)
+            {
+                continue;
+            }
+            for wire in storage::commits(&self.conn, conv.id)? {
+                self.send(conn_id, Frame::Mls(wire))?;
+            }
+            for (id, lacking) in storage::pending_group(&self.conn, conv.id, &me)? {
+                if !lacking.iter().any(|a| a == peer) {
+                    continue;
+                }
+                if let Some(m) = storage::message(&self.conn, id)? {
+                    self.transmit(&conv, &m, conn_id)?;
+                    self.hit("send:written");
+                    self.sent(id, emit)?;
+                }
+            }
+            self.pull_files(&conv, conn_id, Some(peer))?;
+        }
+        Ok(())
+    }
+
+    /// Покинуть группу: «ухожу» — всем внутри MLS, состояние группы стирается.
+    /// Удаляет ушедшего тот из оставшихся, у кого наименьший AID.
+    fn leave_group(&mut self, conv: &Conversation, emit: &mut impl FnMut(EventData)) -> Result<()> {
+        let group = GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default());
+        let wire = self.mls.encrypt(&group, &App::Leave)?;
+        self.forward(conv, &wire, None, emit);
+        self.mls.forget(&group)
+    }
+
+    /// Участник ушёл: MLS не даёт исключить себя коммитом, поэтому удаляет его
+    /// тот из оставшихся, у кого наименьший AID; он же рассылает коммит,
+    /// остальные применят коммит и поправят состав.
+    fn remove_member(
+        &mut self,
+        conv: &Conversation,
+        group: &GroupId,
+        leaver: &[u8],
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<()> {
+        let roster = self.mls.aids(group)?;
+        if !roster.iter().any(|a| a == leaver) {
+            return Ok(());
+        }
+        let mut remaining: Vec<Vec<u8>> = roster.into_iter().filter(|a| a != leaver).collect();
+        remaining.sort();
+        if remaining.first().is_some_and(|a| a == &self.mls.aid) {
+            let commit = self.mls.remove(group, leaver)?;
+            storage::add_commit(&self.conn, conv.id, &commit)?;
+            self.sync_members(conv, group)?;
+            self.forward(conv, &commit, None, emit);
+            emit(EventData::ConversationUpdated(conv.clone()));
         }
         Ok(())
     }

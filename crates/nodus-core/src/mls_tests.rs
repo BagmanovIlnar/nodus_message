@@ -18,14 +18,18 @@ use std::rc::Rc;
 struct Node {
     mls: Mls,
     dir: PathBuf,
+    /// Та же база, что у провайдера MLS.
+    conn: Rc<rusqlite::Connection>,
 }
 
 fn node(name: &str) -> Node {
     let dir = std::env::temp_dir().join(format!("nodus-mls-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let mls = reopen(&dir);
-    Node { mls, dir }
+    let storage = Storage::open_with_key(dir.join("nodus.db").to_str().unwrap(), &[7; 32]).unwrap();
+    let conn = Rc::new(storage.into_conn());
+    let mls = Mls::new(conn.clone()).unwrap();
+    Node { mls, dir, conn }
 }
 
 fn nodes(tag: &str, n: usize) -> Vec<Node> {
@@ -73,9 +77,9 @@ fn text(n: &mut Node, id: &GroupId, text: &str) -> Vec<u8> {
 /// не расшифровался — паника.
 fn accept(n: &mut Node, wire: &[u8]) -> Option<String> {
     match n.mls.decrypt(wire).unwrap() {
-        Some((_, App::Text { text, .. })) => Some(text),
-        Some(_) => panic!("ожидали текст"),
-        None => None,
+        (_, _, Some(App::Text { text, .. }), _) => Some(text),
+        (_, _, Some(_), _) => panic!("ожидали текст"),
+        (_, _, None, _) => None,
     }
 }
 
@@ -93,7 +97,7 @@ fn group(nodes: &mut [Node]) -> GroupId {
             .iter()
             .map(|n| n.mls.key_package().unwrap())
             .collect();
-        let (commit, rest) = nodes[0].mls.add(&id, &kps).unwrap();
+        let (commit, rest) = nodes[0].mls.add_any(&id, &kps).unwrap();
         assert_eq!(accept(&mut nodes[1], &commit), None);
         for n in &mut nodes[2..] {
             n.mls.join(&welcome(&rest), &creator).unwrap();
@@ -181,7 +185,7 @@ fn member_added_removed_and_rejoins() {
 
     // Новый участник: коммит видят все, Welcome — только он.
     let kp = nodes[3].mls.key_package().unwrap();
-    let (commit, fresh) = nodes[0].mls.add(&id, &[kp]).unwrap();
+    let (commit, fresh) = nodes[0].mls.add_any(&id, &[kp]).unwrap();
     assert_eq!(accept(&mut nodes[1], &commit), None);
     assert_eq!(accept(&mut nodes[2], &commit), None);
     let creator = cred(&nodes[0]);
@@ -208,7 +212,7 @@ fn member_added_removed_and_rejoins() {
 
     // Повторный вход: свежий KeyPackage, Welcome — снова в обмене.
     let kp = nodes[1].mls.key_package().unwrap();
-    let (commit, fresh) = nodes[0].mls.add(&id, &[kp]).unwrap();
+    let (commit, fresh) = nodes[0].mls.add_any(&id, &[kp]).unwrap();
     assert_eq!(accept(&mut nodes[2], &commit), None);
     assert_eq!(accept(&mut nodes[3], &commit), None);
     let creator = cred(&nodes[0]);
@@ -356,4 +360,28 @@ fn stale_member_refused_until_missed_commit_arrives() {
     assert!(nodes[1].mls.decrypt(&twice).is_err(), "повтор расшифрован");
     let then = text(&mut nodes[0], &id, "затем");
     assert_eq!(accept(&mut nodes[1], &then), Some("затем".into()));
+}
+
+/// Группа сразу с двумя: та же база после MLS принимает транзакцию хранилища.
+#[test]
+fn create_with_two_then_transaction() {
+    let mut ns = nodes("cw", 3);
+    let members = vec![
+        (ns[1].mls.key_package().unwrap(), cred(&ns[1])),
+        (ns[2].mls.key_package().unwrap(), cred(&ns[2])),
+    ];
+    let (id, w) = ns[0].mls.create_with(&members).unwrap();
+    let creator = cred(&ns[0]);
+    for n in &mut ns[1..] {
+        n.mls.join(&welcome(&w), &creator).unwrap();
+    }
+    assert_eq!(ns[0].mls.aids(&id).unwrap().len(), 3);
+    eprintln!("DBG before tx");
+    ns[0]
+        .conn
+        .unchecked_transaction()
+        .unwrap()
+        .commit()
+        .unwrap();
+    eprintln!("DBG after tx");
 }

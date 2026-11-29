@@ -172,6 +172,34 @@ pub fn messages(
     Ok(list)
 }
 
+/// Квитанция «прочитано»: наши сообщения чата до `up_to` (наша нумерация),
+/// уже доставленные, получают состояние Read. Возвращает изменённые.
+pub(crate) fn mark_read_by_peer(
+    conn: &Connection,
+    conversation_id: i64,
+    up_to: i64,
+) -> Result<Vec<Message>, Error> {
+    conn.execute(
+        "UPDATE outbox SET state = ?3 WHERE state = ?4 AND message_id IN (
+             SELECT m.id FROM messages m
+             WHERE m.conversation_id = ?1 AND m.id <= ?2 AND m.sender = '')",
+        params![
+            conversation_id,
+            up_to,
+            OutboxState::Read as i64,
+            OutboxState::AckedByRecipient as i64
+        ],
+    )?;
+    let mut stmt = conn.prepare_cached(&format!(
+        "{MSG_COLUMNS} WHERE m.conversation_id = ?1 AND m.id <= ?2 AND o.state = ?3 ORDER BY m.id"
+    ))?;
+    let rows = stmt.query_map(
+        params![conversation_id, up_to, OutboxState::Read as i64],
+        row_message,
+    )?;
+    rows.map(|r| r.map_err(Error::from)).collect()
+}
+
 pub fn message(conn: &Connection, id: i64) -> Result<Option<Message>, Error> {
     conn.query_row(&format!("{MSG_COLUMNS} WHERE m.id = ?1"), [id], row_message)
         .optional()
@@ -423,12 +451,14 @@ pub(crate) fn insert_incoming(
     edited: bool,
     forwarded_from: Option<&str>,
     attachment: Option<&Attachment>,
+    from: Option<&[u8]>,
 ) -> Result<Received, Error> {
     let tx = conn.unchecked_transaction()?;
     let known: Option<(i64, String)> = tx
         .query_row(
-            "SELECT id, text FROM messages WHERE conversation_id = ?1 AND remote_id = ?2",
-            params![conversation_id, remote_id],
+            "SELECT id, text FROM messages
+             WHERE conversation_id = ?1 AND remote_id = ?2 AND sender_aid IS ?3",
+            params![conversation_id, remote_id, from],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -439,9 +469,9 @@ pub(crate) fn insert_incoming(
                 .transpose()
                 .map_err(|e| Error::Invalid(format!("вложение: {e}")))?;
             tx.execute(
-                "INSERT INTO messages (conversation_id, sender, at, text, remote_id, edited, forwarded_from, attachment)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![conversation_id, sender, at, text, remote_id, edited as i64, forwarded_from, attachment],
+                "INSERT INTO messages (conversation_id, sender, at, text, remote_id, edited, forwarded_from, attachment, sender_aid)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![conversation_id, sender, at, text, remote_id, edited as i64, forwarded_from, attachment, from],
             )?;
             let id = tx.last_insert_rowid();
             Received::Added(
@@ -583,6 +613,175 @@ pub(crate) fn pending_outbox(conn: &Connection, conversation_id: i64) -> Result<
     rows.map(|r| r.map_err(Error::from)).collect()
 }
 
+// --- Группы (ADR‑027) --------------------------------------------------------
+
+/// Новый групповой чат: строка разговора и состав (`AID`, имя) — включая нас.
+pub(crate) fn create_group(
+    conn: &Connection,
+    title: &str,
+    group_id: &[u8],
+    members: &[(Vec<u8>, String)],
+    now: i64,
+) -> Result<Conversation, Error> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO conversations (kind, title, group_id, accepted, created_at)
+         VALUES (?1, ?2, ?3, 1, ?4)",
+        params![ConversationKind::Group as i64, title, group_id, now],
+    )?;
+    let id = tx.last_insert_rowid();
+    set_members(&tx, id, members)?;
+    let conv = conversation_where(&tx, "c.id = ?1", id)?
+        .ok_or_else(|| Error::NotFound(format!("чат {id}")))?;
+    tx.commit()?;
+    Ok(conv)
+}
+
+/// Состав группы целиком: прежний заменяется.
+pub(crate) fn set_members(
+    conn: &Connection,
+    conversation_id: i64,
+    members: &[(Vec<u8>, String)],
+) -> Result<(), Error> {
+    conn.execute(
+        "DELETE FROM members WHERE conversation_id = ?1",
+        [conversation_id],
+    )?;
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO members (conversation_id, aid, name) VALUES (?1, ?2, ?3)
+         ON CONFLICT (conversation_id, aid) DO UPDATE SET name = excluded.name",
+    )?;
+    for (aid, name) in members {
+        stmt.execute(params![conversation_id, aid, name])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn members(
+    conn: &Connection,
+    conversation_id: i64,
+) -> Result<Vec<(Vec<u8>, String)>, Error> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT aid, name FROM members WHERE conversation_id = ?1 ORDER BY rowid",
+    )?;
+    let rows = stmt.query_map([conversation_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    rows.map(|r| r.map_err(Error::from)).collect()
+}
+
+/// Имя участника, как его знаем мы; неизвестному — «Участник».
+pub(crate) fn member_name(
+    conn: &Connection,
+    conversation_id: i64,
+    aid: &[u8],
+) -> Result<String, Error> {
+    Ok(conn
+        .query_row(
+            "SELECT name FROM members WHERE conversation_id = ?1 AND aid = ?2",
+            params![conversation_id, aid],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "Участник".to_owned()))
+}
+
+/// Квитанция участника на наше сообщение: `(доставили, прочитали, участников)` — без нас.
+pub(crate) fn add_receipt(
+    conn: &Connection,
+    message_id: i64,
+    aid: &[u8],
+    read: bool,
+) -> Result<(usize, usize, usize), Error> {
+    conn.execute(
+        "INSERT INTO receipts (message_id, aid, read) VALUES (?1, ?2, ?3)
+         ON CONFLICT (message_id, aid) DO UPDATE SET read = excluded.read",
+        params![message_id, aid, read as i64],
+    )?;
+    let (delivered, read): (usize, usize) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(read), 0) FROM receipts WHERE message_id = ?1",
+        [message_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let total: usize = conn.query_row(
+        "SELECT COUNT(*) - 1 FROM members
+         WHERE conversation_id = (SELECT conversation_id FROM messages WHERE id = ?1)",
+        [message_id],
+        |r| r.get(0),
+    )?;
+    Ok((delivered, read, total))
+}
+
+/// Кому из участников ещё не доставлено.
+pub(crate) fn lacking_receipts(
+    conn: &Connection,
+    conversation_id: i64,
+    message_id: i64,
+    me: &[u8],
+) -> Result<Vec<Vec<u8>>, Error> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT aid FROM members
+         WHERE conversation_id = ?1 AND aid <> ?2
+           AND aid NOT IN (SELECT aid FROM receipts WHERE message_id = ?3)",
+    )?;
+    let rows = stmt.query_map(params![conversation_id, me, message_id], |r| r.get(0))?;
+    rows.map(|r| r.map_err(Error::from)).collect()
+}
+
+/// Что в группе ещё не всеми получено: `(сообщение, кому)` — только с непустым «кому».
+#[allow(clippy::type_complexity)]
+pub(crate) fn pending_group(
+    conn: &Connection,
+    conversation_id: i64,
+    me: &[u8],
+) -> Result<Vec<(i64, Vec<Vec<u8>>)>, Error> {
+    let mut out = Vec::new();
+    for id in pending_outbox(conn, conversation_id)? {
+        let lacking = lacking_receipts(conn, conversation_id, id, me)?;
+        if !lacking.is_empty() {
+            out.push((id, lacking));
+        }
+    }
+    Ok(out)
+}
+
+/// Коммит группы (состав, ключи): хранится, чтобы донести опоздавшим.
+pub(crate) fn add_commit(
+    conn: &Connection,
+    conversation_id: i64,
+    wire: &[u8],
+) -> Result<(), Error> {
+    conn.execute(
+        "INSERT INTO group_commits (conversation_id, wire) VALUES (?1, ?2)",
+        params![conversation_id, wire],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn commits(conn: &Connection, conversation_id: i64) -> Result<Vec<Vec<u8>>, Error> {
+    let mut stmt = conn
+        .prepare_cached("SELECT wire FROM group_commits WHERE conversation_id = ?1 ORDER BY id")?;
+    let rows = stmt.query_map([conversation_id], |r| r.get(0))?;
+    rows.map(|r| r.map_err(Error::from)).collect()
+}
+
+/// Входящие, прочитанные с прошлого рапорта: `(от кого, его номер)` — для
+/// «прочитано» в группе. Рапорт по ним считается отправленным.
+pub(crate) fn read_receipts_due(
+    conn: &Connection,
+    conversation_id: i64,
+    read_up_to: i64,
+) -> Result<Vec<(Vec<u8>, i64)>, Error> {
+    let mut stmt = conn.prepare_cached(
+        "UPDATE messages SET read_ack = 1
+         WHERE conversation_id = ?1 AND id <= ?2 AND sender <> '' AND read_ack = 0 AND sender_aid IS NOT NULL
+         RETURNING sender_aid, remote_id",
+    )?;
+    let rows = stmt.query_map(params![conversation_id, read_up_to], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })?;
+    rows.map(|r| r.map_err(Error::from)).collect()
+}
+
 fn conversation_where(
     conn: &Connection,
     condition: &str,
@@ -642,19 +841,22 @@ pub fn delete(conn: &Connection, id: i64) -> Result<i64, Error> {
     Ok(conversation_id)
 }
 
-/// Правка собеседником его же сообщения: ищется по его номеру (`remote_id`).
+/// Правка собеседником его же сообщения: ищется по его номеру (`remote_id`);
+/// в группе — ещё и по отправителю (`from`).
 pub(crate) fn edit_remote(
     conn: &Connection,
     conversation_id: i64,
     remote_id: i64,
     text: &str,
+    from: Option<&[u8]>,
 ) -> Result<Option<Message>, Error> {
     let text = clean_text(text, true)?;
     let id: Option<i64> = conn
         .query_row(
             "UPDATE messages SET text = ?3, edited = 1
-             WHERE conversation_id = ?1 AND remote_id = ?2 AND sender <> '' RETURNING id",
-            params![conversation_id, remote_id, text],
+             WHERE conversation_id = ?1 AND remote_id = ?2 AND sender <> '' AND sender_aid IS ?4
+             RETURNING id",
+            params![conversation_id, remote_id, text, from],
             |r| r.get(0),
         )
         .optional()?;
@@ -668,11 +870,13 @@ pub(crate) fn delete_remote(
     conn: &Connection,
     conversation_id: i64,
     remote_id: i64,
+    from: Option<&[u8]>,
 ) -> Result<Option<i64>, Error> {
     let id: Option<i64> = conn
         .query_row(
-            "SELECT id FROM messages WHERE conversation_id = ?1 AND remote_id = ?2 AND sender <> ''",
-            params![conversation_id, remote_id],
+            "SELECT id FROM messages
+             WHERE conversation_id = ?1 AND remote_id = ?2 AND sender <> '' AND sender_aid IS ?3",
+            params![conversation_id, remote_id, from],
             |r| r.get(0),
         )
         .optional()?;
@@ -1070,12 +1274,13 @@ pub fn human_len(bytes: u64) -> String {
 pub(crate) fn pending_files(
     conn: &Connection,
     conversation_id: i64,
+    from: Option<&[u8]>,
 ) -> Result<Vec<Message>, Error> {
     let mut stmt = conn.prepare_cached(&format!(
         "{MSG_COLUMNS} WHERE m.conversation_id = ?1 AND m.sender <> '' AND f.message_id IS NOT NULL \
-         AND f.got >= 0 AND f.got < f.len + ?2 ORDER BY m.id"
+         AND f.got >= 0 AND f.got < f.len + ?2 AND m.sender_aid IS ?3 ORDER BY m.id"
     ))?;
-    let rows = stmt.query_map(params![conversation_id, TAG_LEN as i64], row_message)?;
+    let rows = stmt.query_map(params![conversation_id, TAG_LEN as i64, from], row_message)?;
     rows.map(|r| r.map_err(Error::from)).collect()
 }
 

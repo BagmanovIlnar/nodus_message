@@ -48,6 +48,13 @@ pub(crate) enum App {
     Ack {
         id: i64,
     },
+    /// Квитанция в группе — всем (дойдёт пересылкой), но только про сообщения
+    /// `to`: `id` — его номер, `read` — прочитано, а не просто доставлено.
+    GroupAck {
+        to: Vec<u8>,
+        id: i64,
+        read: bool,
+    },
     /// Правка и удаление своего сообщения — по его номеру у отправителя.
     Edit {
         id: i64,
@@ -64,6 +71,11 @@ pub(crate) enum App {
     Pong {
         n: i64,
     },
+    /// Участник покидает группу; MLS не даёт исключить себя коммитом, поэтому
+    /// удаляет его тот из оставшихся, у кого наименьший AID.
+    Leave,
+    /// Имена участников группы — кем их знает тот, кто последним менял состав.
+    Roster(Vec<(Vec<u8>, String)>),
 }
 
 // --- Провайдер: RustCrypto + наше SQLite-соединение --------------------------
@@ -246,12 +258,14 @@ impl Mls {
             .map_err(mls_err)?
             .into_group(&self.provider)
             .map_err(mls_err)?;
-        let own = self.credential.credential.clone();
-        let caller = group
+        // Позвавший обязан быть в группе с листом, подписанным его ключом
+        // (в личном чате он единственный, кого сверяем).
+        if !group
             .members()
-            .find(|m| m.credential != own)
-            .ok_or_else(|| Error::Mls("в группе нет собеседника".into()))?;
-        check_leaf(&caller.signature_key, &caller.credential, peer)?;
+            .any(|m| check_leaf(&m.signature_key, &m.credential, peer).is_ok())
+        {
+            return Err(Error::Mls("в группе нет позвавшего".into()));
+        }
         let id = group.group_id().clone();
         self.groups.insert(id.clone(), group);
         Ok(id)
@@ -298,12 +312,50 @@ impl Mls {
             .map_err(mls_err)
     }
 
-    // --- Изменение состава и ключей. Движок зовёт пока только тесты (baseline
-    // §20); группы — M6, устройства — M9. ---
+    // --- Изменение состава и ключей. Состав — движок (ADR‑027), обновление
+    // ключей листа — пока тесты (baseline §20); устройства — M9. ---
+
+    /// Новая группа сразу с составом: `(id, Welcome для всех новых)`. Вступающие
+    /// получают одну эпоху — коммит этого добавления никому не нужен.
+    pub(crate) fn create_with(
+        &mut self,
+        members: &[(Vec<u8>, DeviceCredential)],
+    ) -> Result<(GroupId, Vec<u8>), Error> {
+        let config = MlsGroupCreateConfig::builder()
+            .ciphersuite(SUITE)
+            .use_ratchet_tree_extension(true)
+            .build();
+        let group = MlsGroup::new(&self.provider, &self.keys, &config, self.credential.clone())
+            .map_err(mls_err)?;
+        let id = group.group_id().clone();
+        self.groups.insert(id.clone(), group);
+        let (_, welcome) = self.add(&id, members)?;
+        Ok((id, welcome))
+    }
 
     /// Добавить участников по их свежим KeyPackage: `(коммит всем, Welcome новым)`.
-    #[cfg(test)]
+    /// Лист каждого обязан быть подписан ключом устройства из его креденшела
+    /// (иначе нам прислали чужой лист).
     pub(crate) fn add(
+        &mut self,
+        id: &GroupId,
+        members: &[(Vec<u8>, DeviceCredential)],
+    ) -> Result<(Vec<u8>, Vec<u8>), Error> {
+        let kps = members
+            .iter()
+            .map(|(kp, cred)| {
+                let kp = key_package_checked(self.provider.crypto(), kp)?;
+                let leaf = kp.leaf_node();
+                check_leaf(leaf.signature_key().as_slice(), leaf.credential(), cred)?;
+                Ok(kp)
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        self.add_kps(id, &kps)
+    }
+
+    /// То же без проверки кто это: тестам состава группы (baseline §20).
+    #[cfg(test)]
+    pub(crate) fn add_any(
         &mut self,
         id: &GroupId,
         key_packages: &[Vec<u8>],
@@ -312,6 +364,10 @@ impl Mls {
             .iter()
             .map(|kp| key_package_checked(self.provider.crypto(), kp))
             .collect::<Result<Vec<_>, _>>()?;
+        self.add_kps(id, &kps)
+    }
+
+    fn add_kps(&mut self, id: &GroupId, kps: &[KeyPackage]) -> Result<(Vec<u8>, Vec<u8>), Error> {
         let Self {
             groups,
             provider,
@@ -319,7 +375,7 @@ impl Mls {
             ..
         } = self;
         let group = group_mut(groups, provider, id)?;
-        let (commit, welcome, _) = group.add_members(provider, keys, &kps).map_err(mls_err)?;
+        let (commit, welcome, _) = group.add_members(provider, keys, kps).map_err(mls_err)?;
         group.merge_pending_commit(provider).map_err(mls_err)?;
         Ok((
             commit.tls_serialize_detached().map_err(mls_err)?,
@@ -327,8 +383,7 @@ impl Mls {
         ))
     }
 
-    /// Исключить участника с этим AID: коммит остальным.
-    #[cfg(test)]
+    /// Исключить участника с этим AID (себя — «покинуть»): коммит остальным.
     pub(crate) fn remove(&mut self, id: &GroupId, aid: &[u8]) -> Result<Vec<u8>, Error> {
         let Self {
             groups,
@@ -392,6 +447,17 @@ impl Mls {
         Ok(group_mut(groups, provider, id)?.epoch().as_u64())
     }
 
+    /// AID всех участников — состав группы.
+    pub(crate) fn aids(&mut self, id: &GroupId) -> Result<Vec<Vec<u8>>, Error> {
+        let Self {
+            groups, provider, ..
+        } = self;
+        Ok(group_mut(groups, provider, id)?
+            .members()
+            .map(|m| m.credential.serialized_content().to_vec())
+            .collect())
+    }
+
     /// `(AID, ключ шифрования листа)` всех участников — снимок дерева: у всех
     /// участников одной эпохи снимки обязаны совпадать.
     #[cfg(test)]
@@ -415,7 +481,13 @@ impl Mls {
     /// Секреты прошлых эпох не хранятся (политика OpenMLS по умолчанию):
     /// опоздавшее сообщение прошлой эпохи не читается — отправитель повторит
     /// его новым шифротекстом в текущей (ADR-022).
-    pub(crate) fn decrypt(&mut self, wire: &[u8]) -> Result<Option<(GroupId, App)>, Error> {
+    ///
+    /// Для приложения возвращается и AID отправителя — по нему группа знает,
+    /// кто говорит, а личный чат сверяет его с собеседником.
+    pub(crate) fn decrypt(
+        &mut self,
+        wire: &[u8],
+    ) -> Result<(GroupId, Vec<u8>, Option<App>, bool), Error> {
         let incoming = MlsMessageIn::tls_deserialize(&mut &wire[..]).map_err(mls_err)?;
         let message = incoming.try_into_protocol_message().map_err(mls_err)?;
         let id = message.group_id().clone();
@@ -425,19 +497,22 @@ impl Mls {
         let processed = group_mut(groups, provider, &id)?
             .process_message(provider, message)
             .map_err(mls_err)?;
-        Ok(match processed.into_content() {
-            ProcessedMessageContent::ApplicationMessage(app) => Some((
-                id,
-                postcard::from_bytes(&app.into_bytes()).map_err(wire_err)?,
-            )),
+        let from = aid_of(processed.credential())?;
+        // Применённый коммит: состав группы изменился — его доносят опоздавшим.
+        let mut applied = false;
+        let content = match processed.into_content() {
+            ProcessedMessageContent::ApplicationMessage(app) => {
+                Some(postcard::from_bytes(&app.into_bytes()).map_err(wire_err)?)
+            }
             ProcessedMessageContent::StagedCommitMessage(staged) => {
                 group_mut(groups, provider, &id)?
                     .merge_staged_commit(provider, *staged)
                     .map_err(mls_err)?;
+                applied = true;
                 None
             }
             // Предложение копится в очереди до следующего коммита — тот обязан
-            // включить его (M6: группы; в личных чатах предложений пока нет).
+            // включить его (в личных чатах предложений пока нет).
             ProcessedMessageContent::ProposalMessage(proposal) => {
                 group_mut(groups, provider, &id)?
                     .store_pending_proposal(provider.storage(), *proposal)
@@ -445,7 +520,8 @@ impl Mls {
                 None
             }
             _ => None,
-        })
+        };
+        Ok((id, from, content, applied))
     }
 }
 

@@ -53,4 +53,10 @@ ignore = [
     # `cargo audit` читает lock целиком — поэтому исключаем и здесь. Убрать: OpenMLS 0.10.
     { id = "RUSTSEC-2026-0330", reason = "libcrux-kem not built (weak dep of hpke-rs); exit = OpenMLS 0.10" },
     { id = "RUSTSEC-2026-0331", reason = "libcrux-kem not built (weak dep of hpke-rs); exit = OpenMLS 0.10" },
+    # curve25519-dalek 4.1.3 и 5.0.0: неверное скалярное умножение, но только в бэкенде AVX-512.
+    # Мы его не включаем: стабильный тулчейн (для 4.x на stable бэкенда AVX-512 нет вовсе), нигде нет
+    # `--cfg curve25519_dalek_backend`, `target_feature = "avx512ifma,avx512vl"` и `-C target-cpu`;
+    # сборка для aarch64 AVX-512 не имеет. Исправленной версии на момент проверки нет.
+    # Убрать: выйти на версию с исправлением (cargo update -p curve25519-dalek) и снять исключение.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend never enabled: stable toolchain, no cfg/target_feature; exit = patched curve25519-dalek" },
 ]

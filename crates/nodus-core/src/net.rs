@@ -58,6 +58,29 @@ pub(crate) enum Frame {
         offset: u64,
         data: Vec<u8>,
     },
+    /// «Печатает…»: состояния нет, гаснет тайм-аутом у собеседника.
+    Typing,
+    /// Собеседник прочитал наши сообщения до `up_to` (наша нумерация).
+    Read {
+        up_to: i64,
+    },
+    /// Проверенное соединение: «дай свежий KeyPackage — добавляю тебя в группу».
+    GroupKeyPackageAsk,
+    /// Ответ: наш KeyPackage и креденшел устройства (лист подписан его ключом).
+    GroupKeyPackage {
+        kp: Vec<u8>,
+        credential: Vec<u8>,
+    },
+    /// Нас добавили в группу: id группы MLS, название, Welcome для нас, состав
+    /// `(AID, имя)`, как его знает позвавший, и его креденшел — лист позвавшего
+    /// в группе обязан быть подписан его ключом.
+    GroupWelcome {
+        group: Vec<u8>,
+        name: String,
+        welcome: Vec<u8>,
+        members: Vec<(Vec<u8>, String)>,
+        credential: Vec<u8>,
+    },
 }
 
 pub(crate) fn write(stream: &mut TcpStream, frame: &Frame) -> io::Result<()> {
