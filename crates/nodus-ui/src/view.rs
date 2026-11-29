@@ -714,7 +714,20 @@ fn group_info_overlay<'a>(app: &'a App) -> El<'a> {
         .cloned()
         .unwrap_or_default()
         .into_iter()
-        .map(|n| text(n).size(13.0).color(p.window_fg).into())
+        .map(|m| {
+            let button: El<'a> = if m.me {
+                text("").size(13.0).into()
+            } else {
+                sheet_button("Исключить", p, Message::GroupRemove(id, m.aid))
+            };
+            row![
+                text(m.name).size(13.0).color(p.window_fg),
+                space::horizontal(),
+                button,
+            ]
+            .align_y(Alignment::Center)
+            .into()
+        })
         .collect();
     let list = column![
         text("Участники")

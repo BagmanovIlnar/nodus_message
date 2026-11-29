@@ -63,7 +63,9 @@ pub enum Message {
     GroupToggle(i64),
     GroupCreate,
     GroupInfo(i64),
-    GroupMembers(i64, std::result::Result<Vec<String>, String>),
+    GroupMembers(i64, std::result::Result<Vec<nodus_core::Member>, String>),
+    /// Исключить участника группы.
+    GroupRemove(i64, Vec<u8>),
     RequestAccept(i64),
     /// Файл с приглашением (ссылка в тексте или QR на картинке): кнопка в окне
     /// «Новый чат» и перетаскивание файла на окно.
@@ -399,7 +401,7 @@ pub struct App {
     /// Открытый список участников (чат группы).
     pub group_info: Option<i64>,
     /// Состав групп по чатам — как его знает ядро.
-    pub members: std::collections::HashMap<i64, Vec<String>>,
+    pub members: std::collections::HashMap<i64, Vec<nodus_core::Member>>,
     /// Кто печатает: чат → момент последнего сигнала «печатает…».
     typing: HashMap<i64, Instant>,
     /// Когда последний раз сигналили «печатает…» — не чаще TYPING_EVERY.
@@ -1169,7 +1171,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             let chat = &app.chats[app.selected];
             if typing
                 && chat.core
-                && chat.trust.is_some()
+                && (chat.trust.is_some() || chat.group)
                 && !app.editor.text().trim().is_empty()
                 && app.typed_at.is_none_or(|at| at.elapsed() > TYPING_EVERY)
             {
@@ -1603,6 +1605,17 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::GroupMembers(_, Err(e)) => app.banner = Some(e),
+        Message::GroupRemove(id, member) => {
+            let engine = app.engine.clone();
+            return call(
+                &app.engine,
+                Command::GroupRemove {
+                    conversation_id: id,
+                    member,
+                },
+            )
+            .then(move |_| group_members(&engine, id));
+        }
         Message::DialogClose => app.dialog = None,
         Message::DialogTarget(target) => {
             trace(format!("адрес или приглашение: {target:?}"));
@@ -3356,7 +3369,23 @@ mod tests {
             &mut app,
             Message::GroupMembers(
                 100_002,
-                Ok(vec!["Алиса (вы)".into(), "Боб".into(), "Кэрол".into()]),
+                Ok(vec![
+                    nodus_core::Member {
+                        name: "Алиса (вы)".into(),
+                        aid: vec![1],
+                        me: true,
+                    },
+                    nodus_core::Member {
+                        name: "Боб".into(),
+                        aid: vec![2],
+                        me: false,
+                    },
+                    nodus_core::Member {
+                        name: "Кэрол".into(),
+                        aid: vec![3],
+                        me: false,
+                    },
+                ]),
             ),
         );
         assert_eq!(app.chats[i].status, "3 участника");

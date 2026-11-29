@@ -132,6 +132,8 @@ pub(crate) struct Mls {
     /// чтобы собеседник проверил, чем подписан наш лист MLS.
     root: [u8; 32],
     device: DeviceCredential,
+    /// Seed ключа устройства: им подписаны приветствия и вызовы рукопожатия.
+    seed: [u8; 32],
     /// Группы, с которыми работали в этом запуске; остальные читаются из базы.
     groups: HashMap<GroupId, MlsGroup>,
 }
@@ -176,6 +178,7 @@ impl Mls {
             signature_key: keys.to_public_vec().into(),
         };
         let root = identity.public_key();
+        let seed = device.seed();
         Ok(Self {
             provider,
             keys,
@@ -183,6 +186,7 @@ impl Mls {
             aid,
             root,
             device: device.credential,
+            seed,
             groups: HashMap::new(),
         })
     }
@@ -194,6 +198,20 @@ impl Mls {
     /// Креденшел устройства в байтах protobuf — для приветствия.
     pub(crate) fn credential_bytes(&self) -> Vec<u8> {
         self.device.encode_to_vec()
+    }
+
+    /// Креденшел устройства — для подписанного приветствия.
+    pub(crate) fn device(&self) -> &DeviceCredential {
+        &self.device
+    }
+
+    /// Подпись ключом устройства: приветствие и вызов рукопожатия (baseline §6).
+    pub(crate) fn sign_device(&self, payload: &[u8]) -> Result<Vec<u8>, Error> {
+        use ed25519_dalek::Signer;
+        Ok(ed25519_dalek::SigningKey::from_bytes(&self.seed)
+            .sign(payload)
+            .to_bytes()
+            .to_vec())
     }
 
     /// Свежий KeyPackage для того, кто хочет добавить нас в группу.

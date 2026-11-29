@@ -812,16 +812,25 @@ fn edit_delete_sync_and_chat_menu() {
 use prost::Message as _;
 
 /// Зеркало `net::Frame` (тот же порядок вариантов и полей): так тест шлёт
-/// подделки в чужой слушатель.
-#[derive(serde::Serialize)]
+/// подделки в чужой слушатель и читает ответы.
+#[derive(serde::Serialize, serde::Deserialize)]
 enum Wire {
     Hello {
-        aid: Vec<u8>,
+        signed: Vec<u8>,
+        root: Vec<u8>,
         name: String,
         port: u16,
         fresh: bool,
+    },
+    HelloAck {
+        signed: Vec<u8>,
         root: Vec<u8>,
-        credential: Vec<u8>,
+        name: String,
+        port: u16,
+        challenge: Vec<u8>,
+    },
+    Challenge {
+        signature: Vec<u8>,
     },
     KeyPackage {
         aid: Vec<u8>,
@@ -837,6 +846,22 @@ fn frame(w: &Wire) -> Vec<u8> {
     let mut out = Vec::new();
     nodus_protocol::framing::encode(&body, &mut out).unwrap();
     out
+}
+
+/// Первый кадр из сокета (с таймаутом 5 с).
+fn read_frame(sock: &mut std::net::TcpStream) -> Wire {
+    use std::io::Read;
+    sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let mut dec = nodus_protocol::framing::Decoder::new();
+    loop {
+        if let Some(body) = dec.pop() {
+            return postcard::from_bytes(&body).unwrap();
+        }
+        let mut byte = [0u8; 1];
+        sock.read_exact(&mut byte).unwrap();
+        dec.feed(&byte).unwrap();
+    }
 }
 
 fn secured(rx: &mut tokio::sync::broadcast::Receiver<Event>) -> Conversation {
@@ -1062,9 +1087,11 @@ fn conv_a_address(e: &Engine, conversation_id: i64) -> String {
     info.address.unwrap()
 }
 
-/// Подделки по проводу: настоящий аккаунт, называющийся чужим AID, и лист MLS,
-/// подписанный не тем ключом устройства, — соединение закрывается, чата нет.
-/// Честное подключение того же аккаунта — первое знакомство.
+/// Подделки по проводу (baseline §6): настоящий аккаунт, называющийся чужим
+/// AID; испорченная подпись приветствия; возможности без MLS; лист MLS,
+/// подписанный не тем ключом устройства; повтор старого
+/// вызова к новому ответу; кадр без рукопожатия, — соединение закрывается,
+/// чата нет. Честное подключение того же аккаунта — первое знакомство.
 #[test]
 fn forged_handshakes_are_refused() {
     use std::io::Write;
@@ -1086,14 +1113,48 @@ fn forged_handshakes_are_refused() {
     let addr_a = listening(&a);
     let _addr_c = listening(&c);
     let (_, misha) = invite(&c);
-    let hello = |aid: &[u8]| Wire::Hello {
-        aid: aid.to_vec(),
+    // Ключ устройства Миши — из его базы: честные подписи для подделок «позже».
+    use ed25519_dalek::Signer;
+    use nodus_protocol::nodus::protocol::v1::Hello;
+    let seed: [u8; 32] = raw(&dir.join("c.db"), &[3; 32])
+        .query_row("SELECT device_sk FROM devices", [], |r| {
+            r.get::<_, Vec<u8>>(0)
+        })
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let misha_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let now = nodus_core::now_ms().max(0) as u64;
+    let signed_hello = |features: &[&str], timestamp_ms: u64| {
+        let mut hello = Hello {
+            version_min: 1,
+            version_max: 1,
+            aid: misha.credentials[0].aid.clone(),
+            device_id: misha.credentials[0].device_id.clone(),
+            credential: Some(misha.credentials[0].clone()),
+            revocations_digest: vec![0; 32],
+            features: features.iter().map(|f| f.to_string()).collect(),
+            max_envelope: 1024 * 1024,
+            max_frame: 1024 * 1024,
+            nonce: vec![9; 32],
+            timestamp_ms,
+            connection_id: vec![7; 16],
+            signature: vec![],
+        };
+        hello.signature = misha_key
+            .sign(&nodus_protocol::preimage::hello(&hello).unwrap())
+            .to_bytes()
+            .to_vec();
+        hello
+    };
+    let wire_hello = |hello: &Hello| Wire::Hello {
+        signed: hello.encode_to_vec(),
+        root: misha.account_pk.clone(),
         name: "Миша".into(),
         port: 0,
         fresh: false,
-        root: misha.account_pk.clone(),
-        credential: misha.credentials[0].encode_to_vec(),
     };
+    let dial = || std::net::TcpStream::connect(addr_a.replace("localhost", "127.0.0.1")).unwrap();
     let refused = |rx: &mut tokio::sync::broadcast::Receiver<Event>, what: &str| {
         let got = wait_until(rx, |d| matches!(d, EventData::Failed(_)));
         let EventData::Failed(text) = &got else {
@@ -1111,14 +1172,43 @@ fn forged_handshakes_are_refused() {
     };
 
     // AID чужой, ключи свои: AID — хэш корневого ключа, так не бывает.
-    let mut sock = std::net::TcpStream::connect(addr_a.replace("localhost", "127.0.0.1")).unwrap();
-    sock.write_all(&frame(&hello(&[7; 32]))).unwrap();
+    let mut foreign = signed_hello(&["mls"], now);
+    foreign.aid = vec![7; 32];
+    dial().write_all(&frame(&wire_hello(&foreign))).unwrap();
     refused(&mut ea, "неверными ключами");
 
-    // Ключи свои и AID свой, но лист MLS подписан другим ключом устройства.
-    let mut sock = std::net::TcpStream::connect(addr_a.replace("localhost", "127.0.0.1")).unwrap();
-    sock.write_all(&frame(&hello(&misha.credentials[0].aid)))
+    // Подпись не сходится (nonce подменён после подписи).
+    let mut tampered = signed_hello(&["mls"], now);
+    tampered.nonce[0] ^= 1;
+    dial().write_all(&frame(&wire_hello(&tampered))).unwrap();
+    refused(&mut ea, "подпись приветствия");
+
+    // Без MLS в возможностях.
+    dial()
+        .write_all(&frame(&wire_hello(&signed_hello(&["files"], now))))
         .unwrap();
+    refused(&mut ea, "не умеет MLS");
+
+    // Честное рукопожатие Миши, затем лист MLS подписан другим ключом устройства.
+    let hello_i = signed_hello(&["mls"], now);
+    let mut sock = dial();
+    sock.write_all(&frame(&wire_hello(&hello_i))).unwrap();
+    let Wire::HelloAck { signed: ack, .. } = read_frame(&mut sock) else {
+        panic!("ждали HelloAck")
+    };
+    let hello_r = Hello::decode(ack.as_slice()).unwrap();
+    let call = misha_key
+        .sign(&nodus_protocol::preimage::challenge(&hello_i, &hello_r).unwrap())
+        .to_bytes()
+        .to_vec();
+    sock.write_all(&frame(&Wire::Challenge {
+        signature: call.clone(),
+    }))
+    .unwrap();
+    assert!(
+        matches!(read_frame(&mut sock), Wire::KeyPackage { .. }),
+        "после вызова — наш KeyPackage"
+    );
     sock.write_all(&frame(&Wire::KeyPackage {
         aid: misha.credentials[0].aid.clone(),
         name: "Миша".into(),
@@ -1128,6 +1218,22 @@ fn forged_handshakes_are_refused() {
     }))
     .unwrap();
     refused(&mut ea, "не тот, что в креденшеле");
+
+    // Повтор старого вызова к новому ответу: у Алисы свежий nonce — подпись не сходится.
+    let mut sock = dial();
+    sock.write_all(&frame(&wire_hello(&hello_i))).unwrap();
+    assert!(matches!(read_frame(&mut sock), Wire::HelloAck { .. }));
+    sock.write_all(&frame(&Wire::Challenge { signature: call }))
+        .unwrap();
+    refused(&mut ea, "подпись вызова");
+
+    // Кадр без рукопожатия.
+    let mut sock = dial();
+    sock.write_all(&frame(&Wire::Challenge {
+        signature: vec![0; 64],
+    }))
+    .unwrap();
+    refused(&mut ea, "без приветствия");
 
     // Тот же Миша честно — первое знакомство, доверие по первому ключу.
     assert_eq!(
@@ -2090,7 +2196,22 @@ fn members(e: &Engine, conversation_id: i64) -> Vec<String> {
     else {
         unreachable!()
     };
+    names.into_iter().map(|m| m.name).collect()
+}
+
+/// AID участника группы по имени из состава.
+fn member_aid(e: &Engine, conversation_id: i64, name: &str) -> Vec<u8> {
+    let Reply::Members(names) = e
+        .call_blocking(Command::GroupMembers { conversation_id })
+        .unwrap()
+    else {
+        unreachable!()
+    };
     names
+        .into_iter()
+        .find(|m| m.name == name)
+        .map(|m| m.aid)
+        .unwrap()
 }
 
 /// Группа из трёх, где Боб и Кэрол друг с другом не знакомы: сообщения и
@@ -2140,12 +2261,15 @@ fn groups_work_over_direct_connections() {
         mine.len() == 2
     });
     let mine = |who: &str| mine.iter().find(|c| c.title == who).unwrap().id;
+    // У Алисы оба собеседника в сети — в каком бы порядке ни пришли события.
+    let (mut bob_up, mut carol_up) = (false, false);
     wait_until(&mut ea, |d| {
-        matches!(d, EventData::Presence { online: true, .. })
+        bob_up |= online(d, mine("Боб"), true);
+        carol_up |= online(d, mine("Кэрол"), true);
+        bob_up && carol_up
     });
     wait_until(&mut eb, |d| online(d, cb.id, true));
     wait_until(&mut ec, |d| online(d, cc.id, true));
-    let _ = cb;
 
     // Сборка: Алиса выбирает Боба и Кэрол — у всех появляется чат «Пятница».
     a.call_blocking(Command::CreateGroup {
@@ -2264,4 +2388,42 @@ fn groups_work_over_direct_connections() {
     send(&c, gc.id, "снова здесь");
     wait_until(&mut eb, |d| incoming(d, gb.id, "Кэрол", "снова здесь"));
     wait_until(&mut ea, |d| incoming(d, ga.id, "Кэрол", "снова здесь"));
+
+    // «Печатает…» в группе: Кэрол печатает — у Алисы индикатор по этому чату.
+    c.call_blocking(Command::Typing {
+        conversation_id: gc.id,
+    })
+    .unwrap();
+    wait_until(
+        &mut ea,
+        |d| matches!(d, EventData::Typing { conversation_id } if *conversation_id == ga.id),
+    );
+
+    // Алиса исключает Боба: у Алисы и Кэрол двое, Боб больше не участник.
+    let bob = member_aid(&a, ga.id, "Боб");
+    a.call_blocking(Command::GroupRemove {
+        conversation_id: ga.id,
+        member: bob.clone(),
+    })
+    .unwrap();
+    wait_members(&a, ga.id, 2);
+    wait_members(&c, gc.id, 2);
+    assert!(!members(&a, ga.id).contains(&"Боб".to_string()));
+    // Сам Боб коммит исключения не прочтёт — узнаёт от исключившего; писать в группу больше не может.
+    let got = wait_until(&mut eb, |d| matches!(d, EventData::Notice(_)));
+    assert!(
+        matches!(&got, EventData::Notice(t) if t.contains("исключили")),
+        "{got:?}"
+    );
+    let err = b
+        .call_blocking(Command::SendMessage {
+            conversation_id: gb.id,
+            text: "я ещё здесь".into(),
+            reply_to: None,
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("исключены"), "{err}");
+    // Кэрол получает сообщение группы после исключения, Боб — нет.
+    send(&a, ga.id, "только для своих");
+    wait_until(&mut ec, |d| incoming(d, gc.id, "Алиса", "только для своих"));
 }

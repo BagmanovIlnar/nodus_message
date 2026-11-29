@@ -172,6 +172,14 @@ pub struct Conversation {
 }
 
 /// «Информация о контакте» личного чата.
+/// Участник группы для окна «Участники»: имя, AID и `me` — это мы.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Member {
+    pub name: String,
+    pub aid: Vec<u8>,
+    pub me: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContactInfo {
     pub conversation_id: i64,

@@ -13,13 +13,14 @@ use std::path::PathBuf;
 
 use crate::mls::{App, Mls};
 use crate::model::{
-    Attachment, ContactInfo, Conversation, FileKind, FileState, Message, OutboxState, Trust,
+    Attachment, ContactInfo, Conversation, FileKind, FileState, Member, Message, OutboxState, Trust,
 };
 use crate::net::{self, Frame};
 use crate::now_ms;
 use crate::storage::{self, SearchHit, Storage, insert_outgoing};
 use crate::testing::Knobs;
-use nodus_protocol::nodus::protocol::v1::DeviceCredential;
+use nodus_protocol::nodus::protocol::v1::{DeviceCredential, Hello};
+use nodus_protocol::preimage;
 use openmls::prelude::tls_codec::Deserialize;
 use openmls::prelude::{GroupId, MlsMessageBodyIn, MlsMessageIn};
 use prost::Message as _;
@@ -32,7 +33,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot};
 
 #[derive(Debug, thiserror::Error)]
@@ -97,9 +98,15 @@ pub enum Command {
         conversation_id: i64,
         members: Vec<i64>,
     },
-    /// Имена участников группы.
+    /// Состав группы: имена, AID и отметка «это мы».
     GroupMembers {
         conversation_id: i64,
+    },
+    /// Исключить участника из группы (коммит MLS от нас; любой участник может —
+    /// до подписанного списка админов).
+    GroupRemove {
+        conversation_id: i64,
+        member: Vec<u8>,
     },
     /// `before` — id, с которого начинаются более старые (подгрузка при прокрутке).
     LoadMessages {
@@ -236,7 +243,7 @@ pub enum Reply {
     Identity(crate::identity::IdentityInfo),
     Invite(String),
     Contact(ContactInfo),
-    Members(Vec<String>),
+    Members(Vec<Member>),
     File(Vec<u8>),
 }
 
@@ -673,18 +680,39 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
             if !storage::conversation(&conn, conversation_id)?.is_some_and(|g| g.kind.is_group()) {
                 return Err(Error::Invalid("это не группа".into()));
             }
+            let me = c.mls.aid.clone();
             Reply::Members(
                 storage::members(&conn, conversation_id)?
                     .into_iter()
                     .map(|(aid, name)| {
-                        if aid == c.mls.aid {
-                            format!("{} (вы)", c.name())
-                        } else {
-                            name
+                        let me = aid == me;
+                        Member {
+                            name: if me {
+                                format!("{} (вы)", c.name())
+                            } else {
+                                name
+                            },
+                            aid,
+                            me,
                         }
                     })
                     .collect(),
             )
+        }
+        Command::GroupRemove {
+            conversation_id,
+            member,
+        } => {
+            let conv = storage::conversation(&conn, conversation_id)?
+                .filter(|g| g.kind.is_group())
+                .ok_or_else(|| Error::Invalid("это не группа".into()))?;
+            if member == c.mls.aid {
+                c.leave_group(&conv, emit)?;
+            } else {
+                let group = GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default());
+                c.issue_removal(&conv, &group, &member, emit)?;
+            }
+            Reply::Ok
         }
         Command::CreateGroup { name, members } => {
             let name = name.trim();
@@ -760,7 +788,13 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
         }
         Command::Typing { conversation_id } => {
             if let Some(conv) = storage::conversation(&conn, conversation_id)? {
-                c.send_to(&conv, Frame::Typing)?;
+                if conv.kind.is_group() {
+                    // В группе — всем, с кем соединены, как сообщения.
+                    let group = conv.group_id.clone().unwrap_or_default();
+                    c.fan_out(&conv, Frame::GroupTyping { group }, None, emit);
+                } else {
+                    c.send_to(&conv, Frame::Typing)?;
+                }
             }
             Reply::Ok
         }
@@ -784,6 +818,12 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
 /// Одно соединение с собеседником. Пишет только поток движка, читает свой поток.
 struct Conn {
     writer: TcpStream,
+    /// Рукопожатие baseline §6 в разгаре: наше и чужое приветствия.
+    pending: Option<Pending>,
+    /// Рукопожатие завершено: чужой доказал владение ключом устройства.
+    ready: bool,
+    /// С момента открытия: не завершилось за 15 секунд — закрываем.
+    since: Instant,
     /// Адрес, по которому дозвонились мы (`None` — входящее).
     dialed: Option<String>,
     /// Хост собеседника со стороны сокета.
@@ -826,6 +866,17 @@ struct HelloPeer {
     name: String,
     root: Vec<u8>,
     credential: DeviceCredential,
+}
+
+/// Рукопожатие baseline §6 в разгаре: наше подписанное приветствие, чужое
+/// (у звонившего его пока нет) и его неподписанные подсказки.
+#[derive(Clone)]
+struct Pending {
+    mine: Hello,
+    theirs: Option<Hello>,
+    peer: Option<HelloPeer>,
+    port: u16,
+    fresh: bool,
 }
 
 struct Core {
@@ -965,6 +1016,9 @@ impl Core {
             id,
             Conn {
                 writer,
+                pending: None,
+                ready: false,
+                since: Instant::now(),
                 dialed,
                 remote,
                 call_back: None,
@@ -1066,15 +1120,48 @@ impl Core {
     }
 
     /// Кадр нашего приветствия: кто мы (корневый ключ и креденшел устройства).
-    fn hello_frame(&self, fresh: bool) -> Frame {
-        Frame::Hello {
+    fn my_hello(&self) -> Result<Hello> {
+        let credential = self.mls.device().clone();
+        let mut hello = Hello {
+            version_min: PROTOCOL_VERSION,
+            version_max: PROTOCOL_VERSION,
             aid: self.mls.aid.clone(),
-            name: self.name(),
-            port: self.port,
-            fresh,
-            root: self.mls.root().to_vec(),
-            credential: self.mls.credential_bytes(),
-        }
+            device_id: credential.device_id.clone(),
+            credential: Some(credential),
+            revocations_digest: Sha256::digest(b"").to_vec(),
+            features: FEATURES.iter().map(|f| f.to_string()).collect(),
+            max_envelope: MAX_ENVELOPE,
+            max_frame: MAX_ENVELOPE,
+            nonce: random::<32>()?,
+            timestamp_ms: self.now().max(0) as u64,
+            connection_id: random::<16>()?,
+            signature: Vec::new(),
+        };
+        hello.signature = self
+            .mls
+            .sign_device(&preimage::hello(&hello).map_err(preimage_err)?)?;
+        Ok(hello)
+    }
+
+    /// Подпись вызова по обоим приветствиям — ключом устройства.
+    fn challenge_sig(&self, initiator: &Hello, responder: &Hello) -> Result<Vec<u8>> {
+        self.mls
+            .sign_device(&preimage::challenge(initiator, responder).map_err(preimage_err)?)
+    }
+
+    /// Наш кадр приветствия с неподписанными подсказками и само приветствие.
+    fn hello_frame(&self, fresh: bool) -> Result<(Frame, Hello)> {
+        let hello = self.my_hello()?;
+        Ok((
+            Frame::Hello {
+                signed: hello.encode_to_vec(),
+                root: self.mls.root().to_vec(),
+                name: self.name(),
+                port: self.port,
+                fresh,
+            },
+            hello,
+        ))
     }
 
     /// «Позвонить ещё раз» по сохранённому адресу; адреса нет — так и сказать.
@@ -1127,7 +1214,17 @@ impl Core {
         let id = self
             .add_conn(stream, Some(address.to_owned()))
             .ok_or_else(|| Error::Net("не удалось открыть соединение".into()))?;
-        self.send(id, self.hello_frame(false))
+        let (frame, hello) = self.hello_frame(false)?;
+        self.send(id, frame)?;
+        let conn = self.conns.get_mut(&id).expect("только что добавили");
+        conn.pending = Some(Pending {
+            mine: hello,
+            theirs: None,
+            peer: None,
+            port: 0,
+            fresh: false,
+        });
+        Ok(())
     }
 
     /// Кадр от соединения `conn_id`. Ошибка обработки — соединение закрывается:
@@ -1157,8 +1254,21 @@ impl Core {
         if self.conns[&conn_id].superseded {
             return Ok(());
         }
+        let handshake = matches!(
+            frame,
+            Frame::Hello { .. } | Frame::HelloAck { .. } | Frame::Challenge { .. }
+        );
+        let ready = self.conns[&conn_id].ready;
+        if !handshake && !ready {
+            return Err(Error::Net("кадр без рукопожатия".into()));
+        }
+        if ready && matches!(frame, Frame::HelloAck { .. } | Frame::Challenge { .. }) {
+            return Err(Error::Net("повторное рукопожатие".into()));
+        }
         let (kind, fresh) = match &frame {
             Frame::Hello { fresh, .. } => ("frame:Hello", format!(" (fresh = {fresh})")),
+            Frame::HelloAck { .. } => ("frame:HelloAck", String::new()),
+            Frame::Challenge { .. } => ("frame:Challenge", String::new()),
             Frame::KeyPackage { .. } => ("frame:KeyPackage", String::new()),
             Frame::Resumed { .. } => ("frame:Resumed", String::new()),
             Frame::Welcome(_) => ("frame:Welcome", String::new()),
@@ -1174,6 +1284,8 @@ impl Core {
             ),
             Frame::Typing => ("frame:Typing", String::new()),
             Frame::Read { up_to } => ("frame:Read", format!(" (до {up_to})")),
+            Frame::GroupTyping { .. } => ("frame:GroupTyping", String::new()),
+            Frame::GroupRemoved { .. } => ("frame:GroupRemoved", String::new()),
             Frame::GroupKeyPackageAsk => ("frame:GroupKeyPackageAsk", String::new()),
             Frame::GroupKeyPackage { .. } => ("frame:GroupKeyPackage", String::new()),
             Frame::GroupWelcome { name, .. } => ("frame:GroupWelcome", format!(" («{name}»)")),
@@ -1185,62 +1297,95 @@ impl Core {
         self.knobs.wait_held(kind);
         match frame {
             Frame::Hello {
-                aid,
+                signed,
+                root,
                 name,
                 port,
                 fresh,
-                root,
-                credential,
             } => {
-                let name = storage::clean_name(&name);
-                let credential = self.check_peer(&aid, &root, &credential)?;
-                // Звонивший без слушателя (порт 0) не сможет принять ответный звонок.
-                let call_back =
-                    (port > 0).then(|| format!("{}:{port}", self.conns[&conn_id].remote));
-                let known = storage::conversation_by_aid(&self.conn, &aid)?;
-                let secured = known.as_ref().is_some_and(|c| c.is_secured());
-                if let Some(conv) = known.clone().filter(|c| c.blocked) {
-                    // Заблокированным — ни рукопожатия, ни объяснения.
-                    self.bind(conn_id, &conv);
-                    self.closed(conn_id, emit);
-                    return Ok(());
+                let hello = decode_hello(&signed)?;
+                if self.conns[&conn_id].ready {
+                    // Проверенный собеседник потерял базу и просит свежий KeyPackage.
+                    return self.fresh_key_package(conn_id, &hello, &root, &name);
                 }
-                match known.filter(|c| !fresh && c.is_secured()) {
-                    Some(conv) => {
-                        self.send(
-                            conn_id,
-                            Frame::Resumed {
-                                aid: self.mls.aid.clone(),
-                            },
-                        )?;
-                        self.bind(conn_id, &conv);
-                        // Ждём Ping: сеть не доказала, кто на том конце.
-                    }
-                    None => {
-                        let kp = self.mls.key_package()?;
-                        let (my_root, my_credential) =
-                            (self.mls.root().to_vec(), self.mls.credential_bytes());
-                        self.send(
-                            conn_id,
-                            Frame::KeyPackage {
-                                aid: self.mls.aid.clone(),
-                                name: self.name(),
-                                kp,
-                                root: my_root,
-                                credential: my_credential,
-                            },
-                        )?;
-                        let conn = self.conns.get_mut(&conn_id).expect("проверили выше");
-                        conn.hello = Some(HelloPeer {
-                            aid,
-                            name,
-                            root,
-                            credential,
-                        });
-                        conn.call_back = call_back;
-                        conn.duel = !secured;
-                    }
-                }
+                let credential = self.check_hello(&hello, &root)?;
+                let aid = hello.aid.clone();
+                let (mine, my_root) = (self.my_hello()?, self.mls.root().to_vec());
+                let challenge = self.challenge_sig(&hello, &mine)?;
+                self.send(
+                    conn_id,
+                    Frame::HelloAck {
+                        signed: mine.encode_to_vec(),
+                        root: my_root,
+                        name: self.name(),
+                        port: self.port,
+                        challenge,
+                    },
+                )?;
+                let conn = self.conns.get_mut(&conn_id).expect("проверили выше");
+                conn.pending = Some(Pending {
+                    mine,
+                    theirs: Some(hello),
+                    peer: Some(HelloPeer {
+                        aid,
+                        name: storage::clean_name(&name),
+                        root,
+                        credential,
+                    }),
+                    port,
+                    fresh,
+                });
+            }
+            Frame::Challenge { signature } => {
+                let pending = self
+                    .conns
+                    .get(&conn_id)
+                    .and_then(|c| c.pending.clone())
+                    .ok_or_else(|| Error::Net("вызов без приветствия".into()))?;
+                let (theirs, peer) = (
+                    pending.theirs.as_ref().expect("у ответчика есть оба"),
+                    pending.peer.as_ref().expect("у ответчика есть оба"),
+                );
+                let device_pk: [u8; 32] = peer
+                    .credential
+                    .device_pk
+                    .clone()
+                    .try_into()
+                    .map_err(|_| keys_reject("ключ устройства не 32 байта"))?;
+                nodus_protocol::verify_challenge(&signature, theirs, &pending.mine, &device_pk)
+                    .map_err(|e| keys_reject(&format!("подпись вызова: {e}")))?;
+                trace(format!("соединение {conn_id}: рукопожатие завершено"));
+                self.responder_ready(conn_id, pending, emit)?;
+            }
+            Frame::HelloAck {
+                signed,
+                root,
+                name: _,
+                port,
+                challenge,
+            } => {
+                let pending = self
+                    .conns
+                    .get(&conn_id)
+                    .and_then(|c| c.pending.clone())
+                    .ok_or_else(|| Error::Net("ответ без приветствия".into()))?;
+                let theirs = decode_hello(&signed)?;
+                let credential = self.check_hello(&theirs, &root)?;
+                let device_pk: [u8; 32] = credential
+                    .device_pk
+                    .clone()
+                    .try_into()
+                    .map_err(|_| keys_reject("ключ устройства не 32 байта"))?;
+                nodus_protocol::verify_challenge(&challenge, &pending.mine, &theirs, &device_pk)
+                    .map_err(|e| keys_reject(&format!("подпись вызова: {e}")))?;
+                let signature = self.challenge_sig(&pending.mine, &theirs)?;
+                self.send(conn_id, Frame::Challenge { signature })?;
+                let remote = self.conns[&conn_id].remote.clone();
+                let conn = self.conns.get_mut(&conn_id).expect("проверили выше");
+                conn.ready = true;
+                conn.pending = None;
+                conn.call_back = (port > 0).then(|| format!("{remote}:{port}"));
+                trace(format!("соединение {conn_id}: рукопожатие завершено"));
             }
             Frame::KeyPackage {
                 aid,
@@ -1367,7 +1512,7 @@ impl Core {
                             .get_mut(&conn_id)
                             .expect("проверили выше")
                             .fresh_asked = true;
-                        let hello = self.hello_frame(true);
+                        let (hello, _) = self.hello_frame(true)?;
                         self.send(conn_id, hello)?;
                     }
                     None => return Err(Error::Net("собеседник не найден по адресу".into())),
@@ -1377,10 +1522,14 @@ impl Core {
                 // Не разобралось — не повод рвать соединение: в группе это
                 // уже применённый коммит или опоздавшее сообщение прошлой эпохи
                 // (отправитель повторит его в текущей), в личном чате — мусор.
-                let Ok((group, from, app, commit)) = self.mls.decrypt(&wire) else {
-                    trace("сообщение MLS не разобрано");
-                    return Ok(());
+                let decoded = match self.mls.decrypt(&wire) {
+                    Ok(decoded) => decoded,
+                    Err(e) => {
+                        trace(format!("сообщение MLS не разобрано: {e}"));
+                        return Ok(());
+                    }
                 };
+                let (group, from, app, commit) = decoded;
                 let Some(conv) = storage::conversation_by_group(&self.conn, group.as_slice())?
                 else {
                     trace("сообщение из неизвестной группы");
@@ -1662,6 +1811,47 @@ impl Core {
                     }
                 }
             }
+            Frame::GroupRemoved { group } => {
+                let sender = self
+                    .conns
+                    .get(&conn_id)
+                    .filter(|c| c.verified)
+                    .and_then(|c| c.peer.clone());
+                let Some(conv) = storage::conversation_by_group(&self.conn, &group)? else {
+                    return Ok(());
+                };
+                let from_member = sender.as_ref().is_some_and(|s| {
+                    storage::members(&self.conn, conv.id)
+                        .map(|m| m.iter().any(|(a, _)| a == s))
+                        .unwrap_or(false)
+                });
+                if !from_member {
+                    return Err(Error::Net("исключение не от участника группы".into()));
+                }
+                self.mls.forget(&GroupId::from_slice(&group))?;
+                emit(EventData::Notice(format!(
+                    "Вас исключили из группы «{}»",
+                    conv.title
+                )));
+            }
+            Frame::GroupTyping { group } => {
+                // «Печатает…» в группе: от участника по его проверенному соединению.
+                let sender = self
+                    .conns
+                    .get(&conn_id)
+                    .filter(|c| c.verified)
+                    .and_then(|c| c.peer.clone());
+                if let (Some(sender), Some(conv)) =
+                    (sender, storage::conversation_by_group(&self.conn, &group)?)
+                    && storage::members(&self.conn, conv.id)?
+                        .iter()
+                        .any(|(aid, _)| *aid == sender)
+                {
+                    emit(EventData::Typing {
+                        conversation_id: conv.id,
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -1910,6 +2100,163 @@ impl Core {
             return Err(reject("другой корневой ключ, чем сохранённый"));
         }
         Ok(credential)
+    }
+
+    /// Чужое подписанное приветствие (baseline §6): ключи — цепочкой до
+    /// корневого (AID — его хэш, корневой — как сохранён), срок креденшела
+    /// (±10 минут на часы), версия протокола, MLS в возможностях и подпись
+    /// ключом устройства из креденшела. Повторы отсекаются nonce в вызове, а не
+    /// временем: часы сторон могут расходиться сколь угодно.
+    fn check_hello(&mut self, hello: &Hello, root: &[u8]) -> Result<DeviceCredential> {
+        let credential = hello
+            .credential
+            .as_ref()
+            .ok_or_else(|| keys_reject("нет креденшела"))?;
+        let credential = self.check_peer(&hello.aid, root, &credential.encode_to_vec())?;
+        if !(hello.version_min <= PROTOCOL_VERSION && hello.version_max >= PROTOCOL_VERSION) {
+            return Err(Error::Net(format!(
+                "собеседник говорит протоколом версии {}–{}, мы — {PROTOCOL_VERSION}",
+                hello.version_min, hello.version_max
+            )));
+        }
+        let now = self.now().max(0) as u64;
+        if credential.expiry_s != 0
+            && credential.expiry_s.saturating_mul(1000) + CLOCK_TOLERANCE_MS < now
+        {
+            return Err(keys_reject("креденшел устройства просрочен"));
+        }
+        if !hello.features.iter().any(|f| f == FEATURE_MLS) {
+            return Err(Error::Net("собеседник не умеет MLS".into()));
+        }
+        let device_pk: [u8; 32] = credential
+            .device_pk
+            .clone()
+            .try_into()
+            .map_err(|_| keys_reject("ключ устройства не 32 байта"))?;
+        nodus_protocol::verify_hello(hello, &device_pk)
+            .map_err(|e| keys_reject(&format!("подпись приветствия: {e}")))?;
+        Ok(credential)
+    }
+
+    /// Рукопожатие завершено на стороне ответчика: заблокирован — закрываем,
+    /// знакомы — Resumed (владение ключами группы докажет Ping/Pong в MLS),
+    /// иначе — свежий KeyPackage.
+    fn responder_ready(
+        &mut self,
+        conn_id: u64,
+        pending: Pending,
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<()> {
+        let Pending {
+            theirs: Some(_),
+            peer: Some(peer),
+            port,
+            fresh,
+            ..
+        } = pending
+        else {
+            unreachable!("у ответчика есть оба приветствия")
+        };
+        let HelloPeer {
+            aid,
+            name,
+            root,
+            credential,
+        } = peer;
+        let remote = self.conns[&conn_id].remote.clone();
+        let conn = self.conns.get_mut(&conn_id).expect("проверили выше");
+        conn.ready = true;
+        conn.pending = None;
+        // Звонивший без слушателя (порт 0) не сможет принять ответный звонок.
+        let call_back = (port > 0).then(|| format!("{remote}:{port}"));
+        let known = storage::conversation_by_aid(&self.conn, &aid)?;
+        let secured = known.as_ref().is_some_and(|c| c.is_secured());
+        if let Some(conv) = known.clone().filter(|c| c.blocked) {
+            // Заблокированным — ни рукопожатия, ни объяснения.
+            self.bind(conn_id, &conv);
+            self.closed(conn_id, emit);
+            return Ok(());
+        }
+        match known.filter(|c| !fresh && c.is_secured()) {
+            Some(conv) => {
+                self.send(
+                    conn_id,
+                    Frame::Resumed {
+                        aid: self.mls.aid.clone(),
+                    },
+                )?;
+                self.bind(conn_id, &conv);
+            }
+            None => {
+                self.send_key_package(conn_id, aid, name, root, credential, call_back, secured)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ответ на приветствие знакомого, потерявшего базу: свежий KeyPackage.
+    fn fresh_key_package(
+        &mut self,
+        conn_id: u64,
+        hello: &Hello,
+        root: &[u8],
+        name: &str,
+    ) -> Result<()> {
+        let credential = self.check_hello(hello, root)?;
+        let bound = self.conns[&conn_id]
+            .peer
+            .clone()
+            .ok_or_else(|| Error::Net("второе приветствие до рукопожатия".into()))?;
+        if bound != hello.aid {
+            return Err(Error::Net("другой собеседник на соединении".into()));
+        }
+        let call_back = self.conns[&conn_id].call_back.clone();
+        self.send_key_package(
+            conn_id,
+            hello.aid.clone(),
+            storage::clean_name(name),
+            root.to_vec(),
+            credential,
+            call_back,
+            false,
+        )
+    }
+
+    /// Отдать звонившему наш KeyPackage (лист подписан ключом устройства из
+    /// `credential`) и запомнить, кому; ждём Welcome.
+    #[allow(clippy::too_many_arguments)]
+    fn send_key_package(
+        &mut self,
+        conn_id: u64,
+        aid: Vec<u8>,
+        name: String,
+        root: Vec<u8>,
+        credential: DeviceCredential,
+        call_back: Option<String>,
+        secured: bool,
+    ) -> Result<()> {
+        let kp = self.mls.key_package()?;
+        let (my_root, my_credential) = (self.mls.root().to_vec(), self.mls.credential_bytes());
+        self.send(
+            conn_id,
+            Frame::KeyPackage {
+                aid: self.mls.aid.clone(),
+                name: self.name(),
+                kp,
+                root: my_root,
+                credential: my_credential,
+            },
+        )?;
+        let conn = self.conns.get_mut(&conn_id).expect("проверили выше");
+        conn.hello = Some(HelloPeer {
+            aid,
+            name,
+            root,
+            credential,
+        });
+        conn.call_back = call_back;
+        conn.duel = !secured;
+        Ok(())
     }
 
     /// У контакта другое устройство, чем при знакомстве: ключи верные (креденшел
@@ -2257,6 +2604,11 @@ impl Core {
     /// у вложения вместо текста — имя, размер и одноразовый ключ файла.
     fn ciphertext(&mut self, conv: &Conversation, m: &Message) -> Result<Vec<u8>> {
         let group = GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default());
+        if conv.kind.is_group() && self.mls.aids(&group).is_err() {
+            return Err(Error::Invalid(
+                "Вы исключены из этой группы — попросите участников добавить вас снова".into(),
+            ));
+        }
         let app = match storage::file_meta(&self.conn, m.id)? {
             Some(f) => App::File {
                 id: m.id,
@@ -2329,6 +2681,19 @@ impl Core {
     /// Наступил срок повтора: по живому соединению — ещё раз новым шифротекстом
     /// (квитанция могла потеряться), после MAX_ATTEMPTS — «не отправлено».
     fn retry_due(&mut self, emit: &mut impl FnMut(EventData)) -> Result<()> {
+        // Рукопожатие не завершилось за 15 секунд (baseline §6) — закрываем.
+        let stale: Vec<u64> = self
+            .conns
+            .iter()
+            .filter(|(_, c)| !c.ready && c.since.elapsed() > HANDSHAKE_TIMEOUT)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stale {
+            trace(format!(
+                "соединение {id}: рукопожатие не завершилось за 15 с"
+            ));
+            self.closed(id, emit);
+        }
         if !self.conns.values().any(|c| c.verified) {
             return Ok(());
         }
@@ -2589,7 +2954,17 @@ impl Core {
         except: Option<u64>,
         emit: &mut impl FnMut(EventData),
     ) {
-        let frame = Frame::Mls(wire.to_vec());
+        self.fan_out(conv, Frame::Mls(wire.to_vec()), except, emit)
+    }
+
+    /// Любой кадр — всем участникам, с кем мы соединены (кроме `except`).
+    fn fan_out(
+        &mut self,
+        conv: &Conversation,
+        frame: Frame,
+        except: Option<u64>,
+        emit: &mut impl FnMut(EventData),
+    ) {
         let Ok(members) = storage::members(&self.conn, conv.id) else {
             return;
         };
@@ -2795,12 +3170,31 @@ impl Core {
         let mut remaining: Vec<Vec<u8>> = roster.into_iter().filter(|a| a != leaver).collect();
         remaining.sort();
         if remaining.first().is_some_and(|a| a == &self.mls.aid) {
-            let commit = self.mls.remove(group, leaver)?;
-            storage::add_commit(&self.conn, conv.id, &commit)?;
-            self.sync_members(conv, group)?;
-            self.forward(conv, &commit, None, emit);
-            emit(EventData::ConversationUpdated(conv.clone()));
+            self.issue_removal(conv, group, leaver, emit)?;
         }
+        Ok(())
+    }
+
+    /// Коммит об исключении от нас: состав, рассылка, событие.
+    fn issue_removal(
+        &mut self,
+        conv: &Conversation,
+        group: &GroupId,
+        member: &[u8],
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<()> {
+        let commit = self.mls.remove(group, member)?;
+        storage::add_commit(&self.conn, conv.id, &commit)?;
+        self.sync_members(conv, group)?;
+        self.forward(conv, &commit, None, emit);
+        // Исключённый новый epochs-ключ не получит — скажем ему сами.
+        self.send_to_aid(
+            member,
+            Frame::GroupRemoved {
+                group: group.as_slice().to_vec(),
+            },
+        )?;
+        emit(EventData::ConversationUpdated(conv.clone()));
         Ok(())
     }
 
@@ -2869,6 +3263,37 @@ fn gc_files(conn: &rusqlite::Connection, dir: &std::path::Path, prefix: &str) {
 
 /// Адрес в локальной сети: маршрут «наружу» без отправки пакетов (UDP
 /// `connect` только выбирает интерфейс).
+const PROTOCOL_VERSION: u32 = 1;
+const FEATURE_MLS: &str = "mls";
+/// Возможности, которые называем в приветствии; договорённость — пересечение.
+const FEATURES: [&str; 4] = ["mls", "files", "groups", "typing"];
+/// Срок креденшела проверяем с запасом на часы сторон (baseline §6).
+const CLOCK_TOLERANCE_MS: u64 = 10 * 60 * 1000;
+/// Рукопожатие не завершилось — соединение закрывается (baseline §6).
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Лимит конверта и кадра, который называем в приветствии.
+const MAX_ENVELOPE: u32 = 1024 * 1024;
+
+fn keys_reject(what: &str) -> Error {
+    Error::Net(format!(
+        "собеседник представился с неверными ключами: {what}"
+    ))
+}
+
+fn decode_hello(bytes: &[u8]) -> Result<Hello> {
+    Hello::decode(bytes).map_err(|_| Error::Net("приветствие не читается".into()))
+}
+
+fn random<const N: usize>() -> Result<Vec<u8>> {
+    let mut b = vec![0u8; N];
+    getrandom::fill(&mut b).map_err(|e| Error::Invalid(format!("случайность: {e}")))?;
+    Ok(b)
+}
+
+fn preimage_err(e: nodus_protocol::PreimageError) -> Error {
+    Error::Invalid(format!("preimage: {} ({})", e.0, e.1))
+}
+
 fn lan_ip() -> Option<std::net::IpAddr> {
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("10.255.255.255:9").ok()?;

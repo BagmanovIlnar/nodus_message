@@ -1,10 +1,10 @@
-//! Транспорт вертикального среза: TCP, кадр = varint длины + postcard
-//! (`nodus-protocol`, baseline §5). По проводу ездят приветствия (корневой
-//! ключ и креденшел устройства — собеседник по ним проверяет лист MLS),
-//! KeyPackage, Welcome и шифротексты MLS.
-//! ponytail: без TLS и libp2p — заменяется протоколом baseline §5–6 в M3;
-//! пока нет подписанного Hello/Challenge, владение ключом доказывает Ping/Pong
-//! внутри MLS, а доверие корневому ключу — приглашение или первое знакомство.
+//! Транспорт личных чатов: TCP, кадр = varint длины + postcard
+//! (`nodus-protocol`, baseline §5). Рукопожатие baseline §6 — подписанные
+//! ключом устройства Hello/HelloAck/Challenge (ADR‑028), затем KeyPackage,
+//! Welcome и шифротексты MLS; доверие корневому ключу — приглашение или
+//! первое знакомство.
+//! ponytail: без TLS и libp2p — у libp2p 0.57 нет выпущенного libp2p-stream,
+//! свой behavior — следующий заход M3; содержимое всё равно едет внутри MLS.
 
 use crate::engine::Input;
 use nodus_protocol::framing::{self, Decoder};
@@ -19,16 +19,29 @@ const MAX_FRAME: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum Frame {
-    /// Кто подключился. `port` — наш слушатель, чтобы собеседник мог позвонить
-    /// в ответ; `fresh` — выдайте новый KeyPackage, даже если мы знакомы.
+    /// Кто подключился: подписанный ключом устройства protobuf `Hello`
+    /// (baseline §6) и неподписанные подсказки — корневой открытый ключ (32,
+    /// AID — его хэш), имя, `port` нашего слушателя для ответного звонка;
+    /// `fresh` — выдайте новый KeyPackage, даже если мы знакомы.
     Hello {
-        aid: Vec<u8>,
+        signed: Vec<u8>,
+        root: Vec<u8>,
         name: String,
         port: u16,
         fresh: bool,
-        /// Корневой открытый ключ (32) и protobuf `DeviceCredential`.
+    },
+    /// Ответ звонившему: наш подписанный `Hello`, те же подсказки и подпись
+    /// вызова по обоим приветствиям (`NODUS-CHALLENGE-v1`).
+    HelloAck {
+        signed: Vec<u8>,
         root: Vec<u8>,
-        credential: Vec<u8>,
+        name: String,
+        port: u16,
+        challenge: Vec<u8>,
+    },
+    /// Подпись вызова звонившего — по обоим приветствиям, ключом устройства.
+    Challenge {
+        signature: Vec<u8>,
     },
     /// Ответ звонившему: наш KeyPackage (лист подписан ключом устройства из
     /// `credential`) и те же ключи, что в приветствии.
@@ -63,6 +76,17 @@ pub(crate) enum Frame {
     /// Собеседник прочитал наши сообщения до `up_to` (наша нумерация).
     Read {
         up_to: i64,
+    },
+    /// «Печатает…» в группе `group` (id группы MLS): уходит всем, с кем мы
+    /// соединены, как сообщения группы; отправитель — участник.
+    GroupTyping {
+        group: Vec<u8>,
+    },
+    /// «Вас исключили из группы `group»`: коммит новой эпохи исключённый прочитать
+    /// не может (MLS), поэтому исключивший говорит об этом сам — по проверенному
+    /// соединению, будучи участником группы, как мы её знаем.
+    GroupRemoved {
+        group: Vec<u8>,
     },
     /// Проверенное соединение: «дай свежий KeyPackage — добавляю тебя в группу».
     GroupKeyPackageAsk,
