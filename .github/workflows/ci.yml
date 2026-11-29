@@ -1,0 +1,36 @@
+# CI: сборка, clippy и тесты на трёх ОС; спайк MLS; проверка зависимостей.
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - name: Спайк A (MLS): 2, 3 и 10 участников
+        run: cargo run --locked --release --manifest-path tools/spikes/mls-openmls/Cargo.toml
+
+  dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-audit
+      - run: cargo deny check
+      - run: cargo deny --manifest-path tools/spikes/mls-openmls/Cargo.toml --config deny.toml check
+      # Неподдерживаемые зависимости iced (rustybuzz, ttf-parser, zbus*) — предупреждения, не ошибки.
+      - run: cargo audit -q

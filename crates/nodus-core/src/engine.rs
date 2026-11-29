@@ -1,0 +1,2226 @@
+//! Движок: поток-владелец [`Storage`], ключей MLS и соединений. Команды — через
+//! канал, ответ — будущим (для iced) или блокирующе (для тестов и CLI); события —
+//! широковещательно. Входящие кадры и обрывы соединений приходят в тот же поток,
+//! поэтому состояние MLS и базы никем не разделяется.
+
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+
+use crate::mls::{App, Mls};
+use crate::model::{
+    Attachment, ContactInfo, Conversation, FileKind, FileState, Message, OutboxState, Trust,
+};
+use crate::net::{self, Frame};
+use crate::now_ms;
+use crate::storage::{self, SearchHit, Storage, insert_outgoing};
+use crate::testing::Knobs;
+use nodus_protocol::nodus::protocol::v1::DeviceCredential;
+use openmls::prelude::tls_codec::Deserialize;
+use openmls::prelude::{GroupId, MlsMessageBodyIn, MlsMessageIn};
+use prost::Message as _;
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+use tokio::sync::{broadcast, oneshot};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("база данных: {0}")]
+    Db(#[from] rusqlite::Error),
+    #[error("миграция: {0}")]
+    Migration(String),
+    #[error("ключевница: {0}")]
+    Keychain(String),
+    #[error("база не открывается этим ключом")]
+    BadKey,
+    #[error("не найдено: {0}")]
+    NotFound(String),
+    #[error("файловая система: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("некорректный ввод: {0}")]
+    Invalid(String),
+    #[error("защищённый канал: {0}")]
+    Mls(String),
+    #[error("идентичность: {0}")]
+    Identity(String),
+    #[error("сеть: {0}")]
+    Net(String),
+    #[error("ядро остановлено")]
+    EngineStopped,
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<&str> for Error {
+    fn from(s: &str) -> Self {
+        Self::Invalid(s.into())
+    }
+}
+
+fn net_err(e: impl std::fmt::Display) -> Error {
+    Error::Net(e.to_string())
+}
+
+/// Ход рукопожатия и доставки в stderr при `NODUS_TRACE=1`.
+fn trace(s: impl std::fmt::Display) {
+    if std::env::var_os("NODUS_TRACE").is_some() {
+        eprintln!("nodus: {s}");
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    ListConversations,
+    /// `before` — id, с которого начинаются более старые (подгрузка при прокрутке).
+    LoadMessages {
+        conversation_id: i64,
+        before: Option<i64>,
+        limit: usize,
+    },
+    SendMessage {
+        conversation_id: i64,
+        text: String,
+        reply_to: Option<i64>,
+    },
+    /// Принять чат из секции «Запросы» (или заблокировать его — `SetChatBlocked`).
+    /// Ответ сам по себе тоже принимает.
+    AcceptRequest {
+        conversation_id: i64,
+    },
+    /// Переслать сообщение в другой чат: своя копия с подписью, от кого.
+    ForwardMessage {
+        id: i64,
+        to: i64,
+    },
+    SetDraft {
+        conversation_id: i64,
+        draft: Option<String>,
+    },
+    SetPinned {
+        conversation_id: i64,
+        /// `None` — открепить.
+        message_id: Option<i64>,
+    },
+    EditMessage {
+        id: i64,
+        text: String,
+    },
+    DeleteMessage {
+        id: i64,
+    },
+    /// Закрепить чат в списке (`SetChatPinned`) или выключить у него звук.
+    SetChatPinned {
+        conversation_id: i64,
+        on: bool,
+    },
+    SetChatMuted {
+        conversation_id: i64,
+        on: bool,
+    },
+    /// Удалить чат вместе с историей; «Избранное» не удаляется.
+    DeleteChat {
+        conversation_id: i64,
+    },
+    /// Имя, короткий ID, отпечаток и устройство — для окна настроек.
+    GetIdentity,
+    /// Ссылка приглашения `nodus://invite#…` от нашего имени.
+    GetInvite,
+    /// «Информация о контакте»: ID, код безопасности, доверие.
+    Contact {
+        conversation_id: i64,
+    },
+    /// Код безопасности сверен с собеседником (вручную, по другому каналу).
+    ConfirmSafetyCode {
+        conversation_id: i64,
+    },
+    /// Заблокировать контакт: соединение рвётся, новые рукопожатия отклоняются.
+    SetChatBlocked {
+        conversation_id: i64,
+        on: bool,
+    },
+    GetSettings,
+    SetSetting {
+        key: String,
+        value: String,
+    },
+    /// `conversation_id` — искать в одном чате, `None` — по всем.
+    Search {
+        query: String,
+        conversation_id: Option<i64>,
+        limit: usize,
+    },
+    /// Принимать соединения; порт `0` — любой свободный. Ответ — [`Reply::Listening`].
+    StartListening {
+        port: u16,
+    },
+    /// Подключиться по адресу (`адрес:порт`) или по ссылке приглашения
+    /// (`nodus://invite#…`). Чат появляется событием [`EventData::ConversationUpdated`].
+    Connect {
+        target: String,
+    },
+    MarkRead {
+        conversation_id: i64,
+    },
+    /// Отправить ещё раз сообщение, с которым движок сдался («не отправлено»).
+    RetryMessage {
+        id: i64,
+    },
+    /// «Позвонить ещё раз»: собеседник не в сети, а его адрес мы помним.
+    Reconnect {
+        conversation_id: i64,
+    },
+    /// Отправить файл с подписью (может быть пустой). На диске он лежит
+    /// зашифрованным тем же шифротекстом, что уйдёт по проводу.
+    SendFile {
+        conversation_id: i64,
+        path: PathBuf,
+        text: String,
+    },
+    /// Открытое содержимое вложения (для показа и «Сохранить как…»).
+    ReadFile {
+        id: i64,
+    },
+    /// Вложение не скачалось — начать заново.
+    RetryFile {
+        id: i64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reply {
+    Conversations(Vec<crate::model::Conversation>),
+    Messages(Vec<Message>),
+    Sent(Message),
+    Message(Message),
+    Draft,
+    Ok,
+    Settings(BTreeMap<String, String>),
+    Setting,
+    Search(Vec<SearchHit>),
+    Conversation(Conversation),
+    Listening(String),
+    Identity(crate::identity::IdentityInfo),
+    Invite(String),
+    Contact(ContactInfo),
+    File(Vec<u8>),
+}
+
+/// Событие с монотонным локальным номером (baseline §16).
+#[derive(Clone, Debug)]
+pub struct Event {
+    pub id: u64,
+    pub data: EventData,
+}
+
+#[derive(Clone, Debug)]
+pub enum EventData {
+    ConversationUpdated(crate::model::Conversation),
+    MessageAdded(Message),
+    MessageUpdated(Message),
+    MessageDeleted {
+        conversation_id: i64,
+        id: i64,
+    },
+    ConversationDeleted(i64),
+    SettingsChanged(String, String),
+    /// Собеседник подключился или отключился.
+    Presence {
+        conversation_id: i64,
+        online: bool,
+    },
+    /// Не получилось: подключение, отправка, чужой формат. Текст — для пользователя.
+    Failed(String),
+    /// Достойное внимания, но не ошибка (у контакта другое устройство).
+    Notice(String),
+}
+
+/// То, что попадает в поток движка.
+pub(crate) enum Input {
+    Request(Request),
+    Accepted(TcpStream),
+    Dialed {
+        address: String,
+        result: io::Result<TcpStream>,
+    },
+    Frame(u64, Frame),
+    Closed(u64),
+    Shutdown,
+}
+
+enum ReplyTo {
+    Sync(mpsc::Sender<Result<Reply>>),
+    Async(oneshot::Sender<Result<Reply>>),
+}
+
+impl ReplyTo {
+    fn send(self, reply: Result<Reply>) {
+        match self {
+            Self::Sync(tx) => {
+                let _ = tx.send(reply);
+            }
+            Self::Async(tx) => {
+                let _ = tx.send(reply);
+            }
+        }
+    }
+}
+
+pub(crate) struct Request {
+    cmd: Command,
+    reply: ReplyTo,
+}
+
+struct Handle {
+    tx: mpsc::Sender<Input>,
+    events: broadcast::Sender<Event>,
+    knobs: Arc<Knobs>,
+}
+
+/// Лимит одного вложения и окно, которым оно качается по проводу.
+const MAX_FILE: u64 = 50 * 1024 * 1024;
+const FILE_WINDOW: u64 = 512 * 1024;
+
+/// Сколько раз подряд собеседник может промолчать после отправки, прежде чем
+/// сообщение признают недоставленным: 10 + 20 + 40 + 80 с.
+const MAX_ATTEMPTS: i64 = 4;
+/// Как часто движок смотрит, не настал ли срок повтора.
+const RETRY_POLL: Duration = Duration::from_millis(500);
+
+/// Последний дескриптор закрыт — движок останавливается, соединения рвутся.
+impl Drop for Handle {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Input::Shutdown);
+    }
+}
+
+#[derive(Clone)]
+pub struct Engine(Arc<Handle>);
+
+impl Engine {
+    pub fn start(storage: Storage) -> Self {
+        // ponytail: общая корзина во временном каталоге; профиль передаёт свою.
+        Self::start_with_dir(storage, std::env::temp_dir().join("nodus-files"))
+    }
+
+    /// Вложения лежат в `files` зашифрованными; имена — с приставкой из базы
+    /// (одна на профиль), чтобы движки с разными базами не мешали друг другу.
+    pub fn start_with_dir(storage: Storage, files: PathBuf) -> Self {
+        std::fs::create_dir_all(&files).expect("nodus: не создан каталог для вложений");
+        let (tx, rx) = mpsc::channel();
+        let (events, _) = broadcast::channel(1024);
+        let knobs = Arc::new(Knobs::new());
+        std::thread::Builder::new()
+            .name("nodus-engine".into())
+            .spawn({
+                let events = events.clone();
+                let tx = tx.clone();
+                let knobs = knobs.clone();
+                move || run(storage, tx, rx, &events, knobs, files)
+            })
+            .expect("не удалось запустить поток ядра");
+        Self(Arc::new(Handle { tx, events, knobs }))
+    }
+
+    /// Ручки для проверок на сбои.
+    #[doc(hidden)]
+    pub fn knobs(&self) -> Arc<Knobs> {
+        self.0.knobs.clone()
+    }
+
+    /// Выполнить команду, не блокируя поток UI.
+    pub fn call(&self, cmd: Command) -> impl Future<Output = Result<Reply>> + Send + 'static {
+        let (tx, rx) = oneshot::channel();
+        let sent = self.0.tx.send(Input::Request(Request {
+            cmd,
+            reply: ReplyTo::Async(tx),
+        }));
+        async move {
+            sent.map_err(|_| Error::EngineStopped)?;
+            rx.await.map_err(|_| Error::EngineStopped)?
+        }
+    }
+
+    pub fn call_blocking(&self, cmd: Command) -> Result<Reply> {
+        let (tx, rx) = mpsc::channel();
+        self.0
+            .tx
+            .send(Input::Request(Request {
+                cmd,
+                reply: ReplyTo::Sync(tx),
+            }))
+            .map_err(|_| Error::EngineStopped)?;
+        rx.recv().map_err(|_| Error::EngineStopped)?
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.0.events.subscribe()
+    }
+}
+
+/// Следующее событие подписчика; `None` — движок остановлен. Подписчик, не
+/// успевший за потоком, просто пропускает лишнее.
+pub async fn next_event(rx: &mut broadcast::Receiver<Event>) -> Option<Event> {
+    loop {
+        match rx.recv().await {
+            Ok(event) => return Some(event),
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => return None,
+        }
+    }
+}
+
+fn run(
+    storage: Storage,
+    tx: mpsc::Sender<Input>,
+    rx: mpsc::Receiver<Input>,
+    events: &broadcast::Sender<Event>,
+    knobs: Arc<Knobs>,
+    files: PathBuf,
+) {
+    // Ключ не читается или база битая — честно останавливаемся, а не молча теряем историю.
+    let conn = Rc::new(storage.into_conn());
+    let file_prefix = file_prefix(&conn);
+    gc_files(&conn, &files, &file_prefix);
+    let mls = Mls::new(conn.clone()).expect("nodus: защищённый канал не запущен");
+    let mut core = Core {
+        conn,
+        mls,
+        tx,
+        knobs,
+        conns: HashMap::new(),
+        next_conn: 1,
+        groups: HashMap::new(),
+        port: 0,
+        stop: None,
+        listener: None,
+        accept_thread: None,
+        files,
+        file_prefix,
+        pulling: HashSet::new(),
+    };
+    let mut next_event_id = 1u64;
+    let mut emit = |data: EventData| {
+        // Нет подписчиков — не ошибка.
+        let _ = events.send(Event {
+            id: next_event_id,
+            data,
+        });
+        next_event_id += 1;
+    };
+    loop {
+        // Простой — повод посмотреть сроки повторов (запрос один и короткий).
+        let input = match rx.recv_timeout(RETRY_POLL) {
+            Ok(input) => input,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Err(e) = core.retry_due(&mut emit) {
+                    eprintln!("nodus: {e}");
+                    emit(EventData::Failed(e.to_string()));
+                }
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        let failed = match input {
+            Input::Shutdown => break,
+            Input::Request(req) => {
+                let reply = handle(&mut core, req.cmd, &mut emit);
+                req.reply.send(reply);
+                None
+            }
+            Input::Accepted(stream) => {
+                core.add_conn(stream, None);
+                None
+            }
+            Input::Dialed { address, result } => core.dialed(&address, result, &mut emit).err(),
+            Input::Frame(conn_id, frame) => core.frame(conn_id, frame, &mut emit).err(),
+            Input::Closed(conn_id) => {
+                core.closed(conn_id, &mut emit);
+                None
+            }
+        };
+        if let Some(e) = failed {
+            eprintln!("nodus: {e}");
+            emit(EventData::Failed(e.to_string()));
+        }
+    }
+}
+
+fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Result<Reply> {
+    let conn = c.conn.clone();
+    Ok(match cmd {
+        Command::ListConversations => Reply::Conversations(storage::conversations(&conn)?),
+        Command::LoadMessages {
+            conversation_id,
+            before,
+            limit,
+        } => Reply::Messages(storage::messages(&conn, conversation_id, before, limit)?),
+        Command::SendMessage {
+            conversation_id,
+            text,
+            reply_to,
+        } => {
+            return c
+                .send_message(conversation_id, &text, reply_to, None, emit)
+                .map(Reply::Sent);
+        }
+        Command::AcceptRequest { conversation_id } => {
+            storage::accept_request(&conn, conversation_id)?;
+            c.touch(conversation_id, emit)?
+        }
+        Command::ForwardMessage { id, to } => {
+            let m = storage::message(&conn, id)?
+                .ok_or_else(|| Error::NotFound(format!("сообщение {id}")))?;
+            if to == m.conversation_id {
+                return Err(Error::Invalid("Сообщение уже в этом чате".into()));
+            }
+            // Своё пересылается без подписи; пересланное — с подписью исходного отправителя.
+            let from = m
+                .forwarded_from
+                .clone()
+                .or((!m.out() && !m.service).then(|| m.sender.clone()));
+            // Вложение пересылается тем же файлом (должно быть скачано).
+            let file = match &m.file {
+                None => None,
+                Some(FileState::Ready) => {
+                    let a = m.attachment.clone().expect("у вложения есть карточка");
+                    let meta = storage::file_meta(&conn, id)?.expect("строка files есть");
+                    Some((a.name, c.open_file(id, &meta)?))
+                }
+                Some(_) => {
+                    return Err(Error::Invalid(
+                        "Файл еще не скачан — дождитесь и переслите снова".into(),
+                    ));
+                }
+            };
+            return match file {
+                Some((name, bytes)) => c.send_file(to, name, &bytes, &m.text, emit),
+                None => c.send_message(to, &m.text, None, from.as_deref(), emit),
+            }
+            .map(Reply::Sent);
+        }
+        Command::SetDraft {
+            conversation_id,
+            draft,
+        } => {
+            storage::set_draft(&conn, conversation_id, draft.as_deref())?;
+            Reply::Draft
+        }
+        Command::EditMessage { id, text } => {
+            let m = storage::edit(&c.conn, id, &text)?;
+            emit(EventData::MessageUpdated(m.clone()));
+            // Ещё не доставлено (или сдано): собеседник получит уже новый текст;
+            // доставленное — правка уходит ему же по живому соединению.
+            if matches!(m.state, Some(OutboxState::Encrypted | OutboxState::Expired)) {
+                c.requeue(&m, emit)?;
+            } else {
+                c.sync_change(&m, true, emit)?;
+            }
+            Reply::Message(m)
+        }
+        Command::SendFile {
+            conversation_id,
+            path,
+            text,
+        } => {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| Error::Invalid("у файла нет имени".into()))?;
+            let plain =
+                std::fs::read(&path).map_err(|e| net_err(format!("{}: {e}", path.display())))?;
+            return c
+                .send_file(conversation_id, name, &plain, &text, emit)
+                .map(Reply::Sent);
+        }
+        Command::ReadFile { id } => {
+            let meta = storage::file_meta(&conn, id)?
+                .ok_or_else(|| Error::NotFound(format!("у сообщения {id} нет файла")))?;
+            Reply::File(c.open_file(id, &meta)?)
+        }
+        Command::RetryFile { id } => {
+            c.pulling.remove(&id);
+            let _ = std::fs::remove_file(c.file_path(id));
+            storage::set_file_got(&conn, id, 0)?;
+            let m = storage::message(&conn, id)?
+                .ok_or_else(|| Error::NotFound(format!("сообщение {id}")))?;
+            if let Some(conv) = storage::conversation(&conn, m.conversation_id)?
+                && let Some(conn_id) = conv.peer_aid.as_ref().and_then(|aid| c.conn_for(aid))
+            {
+                c.pull_files(&conv, conn_id)?;
+            }
+            emit(EventData::MessageUpdated(
+                storage::message(&conn, id)?.unwrap_or(m),
+            ));
+            Reply::Ok
+        }
+        Command::DeleteMessage { id } => {
+            let m = storage::message(&c.conn, id)?;
+            let conversation_id = storage::delete(&c.conn, id)?;
+            c.forget_file(id);
+            emit(EventData::MessageDeleted {
+                conversation_id,
+                id,
+            });
+            if let Some(c) = storage::conversation(&c.conn, conversation_id)? {
+                emit(EventData::ConversationUpdated(c));
+            }
+            if let Some(m) = m {
+                c.sync_change(&m, false, emit)?;
+            }
+            Reply::Ok
+        }
+        Command::SetChatPinned {
+            conversation_id,
+            on,
+        } => {
+            storage::set_chat_flag(&conn, "pinned", conversation_id, on)?;
+            c.touch(conversation_id, emit)?
+        }
+        Command::SetChatMuted {
+            conversation_id,
+            on,
+        } => {
+            storage::set_chat_flag(&conn, "muted", conversation_id, on)?;
+            c.touch(conversation_id, emit)?
+        }
+        Command::DeleteChat { conversation_id } => {
+            if conversation_id <= 1 {
+                return Err(Error::Invalid("«Избранное» не удаляется".into()));
+            }
+            // ponytail: состояние MLS группы собеседника остаётся в базе до
+            // чистки M2; новое знакомство создаёт новую группу.
+            for id in storage::messages_with_files(&conn, conversation_id)? {
+                c.forget_file(id);
+            }
+            storage::delete_conversation(&conn, conversation_id)?;
+            emit(EventData::ConversationDeleted(conversation_id));
+            Reply::Ok
+        }
+        Command::GetIdentity => Reply::Identity(crate::identity::info(&conn)?),
+        Command::GetInvite => {
+            if c.port == 0 {
+                return Err(Error::Invalid(
+                    "приглашение содержит адрес, а мы не слушаем порт".into(),
+                ));
+            }
+            let port = c.port;
+            // ponytail: адрес в локальной сети — по маршруту «наружу» без
+            // перечисления интерфейсов; если не вышло — только localhost.
+            let mut addresses = Vec::new();
+            if let Some(ip) = lan_ip() {
+                let host = if ip.is_ipv6() {
+                    format!("[{ip}]")
+                } else {
+                    ip.to_string()
+                };
+                addresses.push(format!("{host}:{port}"));
+            }
+            addresses.push(format!("localhost:{port}"));
+            Reply::Invite(crate::identity::invite_link(&conn, &c.name(), &addresses)?)
+        }
+        Command::Contact { conversation_id } => Reply::Contact(c.contact(conversation_id)?),
+        Command::ConfirmSafetyCode { conversation_id } => {
+            storage::set_trust(&conn, conversation_id, Trust::Confirmed)?;
+            c.touch(conversation_id, emit)?
+        }
+        Command::SetChatBlocked {
+            conversation_id,
+            on,
+        } => {
+            storage::set_chat_flag(&conn, "blocked", conversation_id, on)?;
+            let peer = storage::conversation(&conn, conversation_id)?
+                .and_then(|conv| conv.peer_aid)
+                .and_then(|aid| c.conn_for(&aid));
+            if let Some(conn_id) = peer {
+                c.closed(conn_id, emit);
+            }
+            c.touch(conversation_id, emit)?
+        }
+        Command::SetPinned {
+            conversation_id,
+            message_id,
+        } => {
+            let c = storage::set_pinned(&conn, conversation_id, message_id)?;
+            emit(EventData::ConversationUpdated(c.clone()));
+            Reply::Ok
+        }
+        Command::GetSettings => Reply::Settings(storage::read_settings(&conn)?),
+        Command::SetSetting { key, value } => {
+            storage::set_setting(&conn, &key, &value)?;
+            emit(EventData::SettingsChanged(key, value));
+            Reply::Setting
+        }
+        Command::Search {
+            query,
+            conversation_id,
+            limit,
+        } => Reply::Search(storage::search(&conn, &query, conversation_id, limit)?),
+        Command::StartListening { port } => Reply::Listening(c.listen(port)?),
+        Command::Connect { target } => c.connect(&target, emit)?,
+        Command::Reconnect { conversation_id } => {
+            c.reconnect(conversation_id, emit)?;
+            Reply::Ok
+        }
+        Command::MarkRead { conversation_id } => {
+            let conv = storage::mark_read(&conn, conversation_id)?;
+            emit(EventData::ConversationUpdated(conv.clone()));
+            Reply::Conversation(conv)
+        }
+        Command::RetryMessage { id } => {
+            let m = storage::message(&conn, id)?
+                .ok_or_else(|| Error::NotFound(format!("сообщение {id}")))?;
+            if !matches!(
+                m.state,
+                Some(OutboxState::AckedByRecipient | OutboxState::Read) | None
+            ) {
+                c.requeue(&m, emit)?;
+            }
+            Reply::Message(
+                storage::message(&conn, id)?
+                    .ok_or_else(|| Error::NotFound(format!("сообщение {id}")))?,
+            )
+        }
+    })
+}
+
+/// Одно соединение с собеседником. Пишет только поток движка, читает свой поток.
+struct Conn {
+    writer: TcpStream,
+    /// Адрес, по которому дозвонились мы (`None` — входящее).
+    dialed: Option<String>,
+    /// Хост собеседника со стороны сокета.
+    remote: String,
+    /// Куда звонить в ответ: хост сокета + порт слушателя из приветствия.
+    call_back: Option<String>,
+    peer: Option<Vec<u8>>,
+    /// Приветствие от того, кому мы выдали KeyPackage и ждём Welcome.
+    hello: Option<HelloPeer>,
+    fresh_asked: bool,
+    /// Собеседник доказал владение ключами группы (ответил на Ping) — только
+    /// тогда ему уходят сообщения и «в сети».
+    verified: bool,
+    ping: Option<i64>,
+    /// Мы выдали KeyPackage тому, с кем у нас ещё не было группы; если он тоже
+    /// нам позвонил, у каждой стороны выйдет своя — победит меньший id.
+    duel: bool,
+    /// Закрыто нами молча: вместо него работает другое соединение с ним же.
+    superseded: bool,
+}
+
+impl Conn {
+    /// AID собеседника, если он уже известен по этому соединению.
+    fn aid(&self) -> Option<&[u8]> {
+        self.peer
+            .as_deref()
+            .or_else(|| self.hello.as_ref().map(|h| h.aid.as_slice()))
+    }
+
+    fn owns(&self, aid: &[u8]) -> bool {
+        self.aid() == Some(aid)
+    }
+}
+
+/// Кто представился по соединению: AID, имя, корневой ключ и креденшел
+/// устройства (проверены: подпись корневым ключом, AID = его хэш).
+#[derive(Clone)]
+struct HelloPeer {
+    aid: Vec<u8>,
+    name: String,
+    root: Vec<u8>,
+    credential: DeviceCredential,
+}
+
+struct Core {
+    /// Соединение базы — общее с провайдером MLS.
+    conn: Rc<rusqlite::Connection>,
+    mls: Mls,
+    tx: mpsc::Sender<Input>,
+    knobs: Arc<Knobs>,
+    conns: HashMap<u64, Conn>,
+    next_conn: u64,
+    /// Группа MLS → чат.
+    groups: HashMap<GroupId, i64>,
+    /// Порт своего слушателя (`0` — не слушаем).
+    port: u16,
+    /// Остановлен — поток accept закрывает слушатель.
+    stop: Option<Arc<AtomicBool>>,
+    /// Адрес своего слушателя.
+    listener: Option<SocketAddr>,
+    /// Поток accept: при остановке дожидаемся, когда он закроет слушатель.
+    accept_thread: Option<std::thread::JoinHandle<()>>,
+    /// Каталог зашифрованных вложений и приставка имён наших файлов.
+    files: PathBuf,
+    file_prefix: String,
+    /// Вложения, по которым уже отправлен запрос окна (один в полёте на файл).
+    pulling: HashSet<i64>,
+}
+
+/// Движок останавливается — соединения закрываются целиком (и со стороны
+/// читающих потоков), иначе собеседник не узнает об этом до своего таймаута.
+impl Drop for Core {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.stop {
+            stop.store(true, Ordering::Relaxed);
+        }
+        // Будим поток accept: он увидит остановку и закроет слушатель сразу,
+        // а не при следующем опросе.
+        if let Some(addr) = self.listener {
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+        }
+        if let Some(thread) = self.accept_thread.take() {
+            let _ = thread.join();
+        }
+        for conn in self.conns.values() {
+            let _ = conn.writer.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+impl Core {
+    fn listen(&mut self, port: u16) -> Result<String> {
+        if self.port != 0 {
+            return Ok(self.my_address());
+        }
+        // Все интерфейсы: так работает и локальная сеть.
+        let listener = TcpListener::bind(("0.0.0.0", port)).map_err(net_err)?;
+        let local = listener.local_addr().map_err(net_err)?;
+        self.port = local.port();
+        self.listener = Some(local);
+        trace(format!("слушаем порт {}", self.port));
+        let tx = self.tx.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.stop = Some(stop.clone());
+        // Неблокирующий accept: с остановкой движка слушатель закрывается сам,
+        // а не остаётся принимать «в никуда» до конца процесса.
+        listener.set_nonblocking(true).map_err(net_err)?;
+        self.accept_thread = Some(
+            std::thread::Builder::new()
+                .name("nodus-accept".into())
+                .spawn(move || {
+                    loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                let _ = stream.set_nonblocking(false);
+                                if tx.send(Input::Accepted(stream)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                if stop.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .map_err(net_err)?,
+        );
+
+        Ok(self.my_address())
+    }
+
+    fn my_address(&self) -> String {
+        format!("localhost:{}", self.port)
+    }
+
+    fn name(&self) -> String {
+        crate::mls::display_name(&self.conn)
+    }
+
+    fn add_conn(&mut self, stream: TcpStream, dialed: Option<String>) -> Option<u64> {
+        let _ = stream.set_nodelay(true);
+        // ponytail: запись в сокет — из потока движка, таймаут 5 с; зависший
+        // собеседник на это время задержит ответы на команды UI.
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let remote = stream
+            .peer_addr()
+            .map(|a| a.ip().to_string())
+            .unwrap_or_default();
+        let writer = stream.try_clone().ok()?;
+        let id = self.next_conn;
+        self.next_conn += 1;
+        trace(format!(
+            "соединение {id}: {} → {}",
+            self.my_address(),
+            remote
+        ));
+        net::spawn_reader(stream, id, self.tx.clone());
+        self.conns.insert(
+            id,
+            Conn {
+                writer,
+                dialed,
+                remote,
+                call_back: None,
+                peer: None,
+                hello: None,
+                fresh_asked: false,
+                verified: false,
+                ping: None,
+                duel: false,
+                superseded: false,
+            },
+        );
+        Some(id)
+    }
+
+    /// Другое живое соединение с этим собеседником.
+    fn rival(&self, conn_id: u64, aid: &[u8]) -> bool {
+        self.conns
+            .iter()
+            .any(|(&id, c)| id != conn_id && !c.superseded && c.owns(aid))
+    }
+
+    /// Рукопожатие на `conn_id` завершено: остальные соединения с ним не нужны.
+    fn keep_one(&mut self, conn_id: u64, aid: &[u8]) {
+        for (id, c) in self.conns.iter_mut() {
+            if *id != conn_id && !c.superseded && c.owns(aid) {
+                c.superseded = true;
+                let _ = c.writer.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    /// Закрыть соединение молча: вместо него работает другое с тем же собеседником.
+    fn supersede(&mut self, conn_id: u64) {
+        if let Some(c) = self.conns.get_mut(&conn_id) {
+            c.superseded = true;
+            let _ = c.writer.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// Подключиться по адресу или по приглашению (или открыть уже существующий
+    /// чат с ним).
+    fn connect(&mut self, target: &str, emit: &mut impl FnMut(EventData)) -> Result<Reply> {
+        if target
+            .trim_start()
+            .starts_with(nodus_protocol::INVITE_PREFIX)
+        {
+            return self.connect_invite(target, emit);
+        }
+        let address = target.trim();
+        if address.is_empty() || !address.contains(':') {
+            return Err(Error::Invalid(
+                "нужен адрес вида «адрес:порт», например 127.0.0.1:4881".into(),
+            ));
+        }
+        let connected = self
+            .conns
+            .values()
+            .find(|c| {
+                c.verified
+                    && (c.dialed.as_deref() == Some(address)
+                        || c.call_back.as_deref() == Some(address))
+            })
+            .and_then(|c| c.peer.clone());
+        if let Some(peer) = connected
+            && let Some(conv) = storage::conversation_by_aid(&self.conn, &peer)?
+        {
+            emit(EventData::ConversationUpdated(conv.clone()));
+            return Ok(Reply::Conversation(conv));
+        }
+        self.dial(address);
+        Ok(Reply::Ok)
+    }
+
+    /// По ссылке приглашения: ключи проверяются, контакт запоминается с
+    /// доверием «по приглашению» и мы звоним по первой подсказке адреса.
+    fn connect_invite(&mut self, url: &str, emit: &mut impl FnMut(EventData)) -> Result<Reply> {
+        let invite =
+            nodus_protocol::parse_invite_url(url).map_err(|e| Error::Invalid(e.to_string()))?;
+        let aid = nodus_protocol::verify_invite(&invite)
+            .map_err(|e| Error::Invalid(format!("приглашение не проходит проверку: {e}")))?;
+        if aid.as_slice() == self.mls.aid {
+            return Err(Error::Invalid(
+                "это ссылка вашего собственного приглашения".into(),
+            ));
+        }
+        let credential = &invite.credentials[0];
+        let conv = storage::add_contact(
+            &self.conn,
+            &storage::clean_name(&invite.name),
+            &aid,
+            &invite.account_pk,
+            &credential.device_id,
+            Some(&invite.addresses[0]),
+        )?;
+        emit(EventData::ConversationUpdated(conv));
+        self.dial(&invite.addresses[0]);
+        Ok(Reply::Ok)
+    }
+
+    /// Кадр нашего приветствия: кто мы (корневый ключ и креденшел устройства).
+    fn hello_frame(&self, fresh: bool) -> Frame {
+        Frame::Hello {
+            aid: self.mls.aid.clone(),
+            name: self.name(),
+            port: self.port,
+            fresh,
+            root: self.mls.root().to_vec(),
+            credential: self.mls.credential_bytes(),
+        }
+    }
+
+    /// «Позвонить ещё раз» по сохранённому адресу; адреса нет — так и сказать.
+    fn reconnect(&mut self, conversation_id: i64, emit: &mut impl FnMut(EventData)) -> Result<()> {
+        let conv = storage::conversation(&self.conn, conversation_id)?
+            .ok_or_else(|| Error::NotFound(format!("чат {conversation_id}")))?;
+        let connected = conv
+            .peer_aid
+            .as_ref()
+            .is_some_and(|aid| self.conn_for(aid).is_some());
+        match (connected, conv.address.as_deref()) {
+            (false, Some(address)) => self.dial(address),
+            (false, None) => emit(EventData::Failed(
+                "Адрес собеседника неизвестен — попросите у него новое приглашение".into(),
+            )),
+            (true, _) => {}
+        }
+        Ok(())
+    }
+
+    fn dial(&mut self, address: &str) {
+        let tx = self.tx.clone();
+        let address = address.to_owned();
+        std::thread::Builder::new()
+            .name("nodus-dial".into())
+            .spawn(move || {
+                let result = dial(&address);
+                let _ = tx.send(Input::Dialed { address, result });
+            })
+            .expect("не удалось запустить поток подключения");
+    }
+
+    fn dialed(
+        &mut self,
+        address: &str,
+        result: io::Result<TcpStream>,
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<()> {
+        let stream = match result {
+            Ok(stream) => stream,
+            Err(e) => {
+                trace(format!("не удалось подключиться к {address}: {e}"));
+                emit(EventData::Failed(format!(
+                    "Не удалось подключиться к {address}: {}",
+                    human_io(&e)
+                )));
+                return Ok(());
+            }
+        };
+        let id = self
+            .add_conn(stream, Some(address.to_owned()))
+            .ok_or_else(|| Error::Net("не удалось открыть соединение".into()))?;
+        self.send(id, self.hello_frame(false))
+    }
+
+    /// Кадр от соединения `conn_id`. Ошибка обработки — соединение закрывается:
+    /// дальше по нему всё равно договариваться не о чем.
+    fn frame(
+        &mut self,
+        conn_id: u64,
+        frame: Frame,
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<()> {
+        let result = self.frame_inner(conn_id, frame, emit);
+        if result.is_err() {
+            self.closed(conn_id, emit);
+        }
+        result
+    }
+
+    fn frame_inner(
+        &mut self,
+        conn_id: u64,
+        frame: Frame,
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<()> {
+        if !self.conns.contains_key(&conn_id) {
+            return Err(Error::Net("кадр из закрытого соединения".into()));
+        }
+        if self.conns[&conn_id].superseded {
+            return Ok(());
+        }
+        let (kind, fresh) = match &frame {
+            Frame::Hello { fresh, .. } => ("frame:Hello", format!(" (fresh = {fresh})")),
+            Frame::KeyPackage { .. } => ("frame:KeyPackage", String::new()),
+            Frame::Resumed { .. } => ("frame:Resumed", String::new()),
+            Frame::Welcome(_) => ("frame:Welcome", String::new()),
+            Frame::Mls(_) => ("frame:Mls", String::new()),
+            Frame::FileAsk { offset, .. } => ("frame:FileAsk", format!(" (offset = {offset})")),
+            Frame::FileData {
+                id: _,
+                offset,
+                data,
+            } => (
+                "frame:FileData",
+                format!(" (offset = {offset}, {} Б)", data.len()),
+            ),
+        };
+        trace(format!(
+            "соединение {conn_id}: кадр {}{fresh}",
+            kind.trim_start_matches("frame:")
+        ));
+        self.knobs.wait_held(kind);
+        match frame {
+            Frame::Hello {
+                aid,
+                name,
+                port,
+                fresh,
+                root,
+                credential,
+            } => {
+                let name = storage::clean_name(&name);
+                let credential = self.check_peer(&aid, &root, &credential)?;
+                // Звонивший без слушателя (порт 0) не сможет принять ответный звонок.
+                let call_back =
+                    (port > 0).then(|| format!("{}:{port}", self.conns[&conn_id].remote));
+                let known = storage::conversation_by_aid(&self.conn, &aid)?;
+                let secured = known.as_ref().is_some_and(|c| c.is_secured());
+                if let Some(conv) = known.clone().filter(|c| c.blocked) {
+                    // Заблокированным — ни рукопожатия, ни объяснения.
+                    self.bind(conn_id, &conv);
+                    self.closed(conn_id, emit);
+                    return Ok(());
+                }
+                match known.filter(|c| !fresh && c.is_secured()) {
+                    Some(conv) => {
+                        self.send(
+                            conn_id,
+                            Frame::Resumed {
+                                aid: self.mls.aid.clone(),
+                            },
+                        )?;
+                        self.bind(conn_id, &conv);
+                        // Ждём Ping: сеть не доказала, кто на том конце.
+                    }
+                    None => {
+                        let kp = self.mls.key_package()?;
+                        let (my_root, my_credential) =
+                            (self.mls.root().to_vec(), self.mls.credential_bytes());
+                        self.send(
+                            conn_id,
+                            Frame::KeyPackage {
+                                aid: self.mls.aid.clone(),
+                                name: self.name(),
+                                kp,
+                                root: my_root,
+                                credential: my_credential,
+                            },
+                        )?;
+                        let conn = self.conns.get_mut(&conn_id).expect("проверили выше");
+                        conn.hello = Some(HelloPeer {
+                            aid,
+                            name,
+                            root,
+                            credential,
+                        });
+                        conn.call_back = call_back;
+                        conn.duel = !secured;
+                    }
+                }
+            }
+            Frame::KeyPackage {
+                aid,
+                name,
+                kp,
+                root,
+                credential,
+            } => {
+                let name = storage::clean_name(&name);
+                let address = self.conns[&conn_id].dialed.clone();
+                // Звонившему AID и ключи собеседника говорит сам этот кадр.
+                let credential = self.check_peer(&aid, &root, &credential)?;
+                let (group, peer, welcome) = self.mls.create_group(&kp, &credential)?;
+                // Одновременный звонок обоих: у каждой стороны своя группа, а Welcome
+                // собеседника мы, возможно, уже приняли по другому соединению. Побеждает
+                // меньший id — он сравнивает те же два.
+                if let Some(old) = storage::conversation_by_aid(&self.conn, &peer)?
+                    && old.is_secured()
+                    && old.group_id.as_deref() != Some(group.as_slice())
+                    && self.rival(conn_id, &peer)
+                    && group.as_slice() >= old.group_id.as_deref().unwrap_or_default()
+                {
+                    trace("двое позвонили друг другу: их группа меньше — работаем по ней");
+                    self.mls.forget(&group)?;
+                    self.bind(conn_id, &old);
+                    self.keep_one(conn_id, &peer);
+                    return self.challenge(conn_id, &old);
+                }
+                let tx = self.conn.unchecked_transaction()?;
+                let conv = storage::upsert_conversation(
+                    &tx,
+                    &name,
+                    &peer,
+                    &root,
+                    &credential.device_id,
+                    group.as_slice(),
+                    address.as_deref(),
+                    true,
+                )?;
+                tx.commit()?;
+                self.hit("handshake:group");
+                self.send(conn_id, Frame::Welcome(welcome))?;
+                self.own_group(&group, &conv);
+                self.bind(conn_id, &conv);
+                self.note_device(&conv, &credential.device_id, emit);
+                emit(EventData::ConversationUpdated(conv.clone()));
+                self.challenge(conn_id, &conv)?;
+                // Другое соединение с ним не трогаем: по нему может идти Welcome
+                // с его группой — его разберёт обработчик Welcome (и решит,
+                // чья группа меньше).
+            }
+            Frame::Welcome(wire) => {
+                let hello = self
+                    .conns
+                    .get(&conn_id)
+                    .and_then(|c| c.hello.clone())
+                    .ok_or_else(|| Error::Net("Welcome без приветствия".into()))?;
+                let address = self.conns[&conn_id].call_back.clone();
+                let incoming = MlsMessageIn::tls_deserialize(&mut &wire[..])
+                    .map_err(|e| Error::Net(format!("чужой Welcome: {e}")))?;
+                let MlsMessageBodyIn::Welcome(welcome) = incoming.extract() else {
+                    return Err(Error::Net("ожидался Welcome".into()));
+                };
+                let duel = self.conns.get(&conn_id).map(|c| c.duel).unwrap_or(false);
+                let tx = self.conn.unchecked_transaction()?;
+                let group = self.mls.join(&welcome, &hello.credential)?;
+                let peer = self.mls.peer_of(&group)?;
+                if peer != hello.aid {
+                    return Err(Error::Net("Welcome от другого собеседника".into()));
+                }
+                // Одновременный звонок обоих: своя группа уже есть с другого
+                // соединения. Побеждает меньший id — он сравнивает те же два.
+                if duel
+                    && let Some(old) = storage::conversation_by_aid(&self.conn, &peer)?
+                    && old.is_secured()
+                    && old.group_id.as_deref() != Some(group.as_slice())
+                    && self.rival(conn_id, &peer)
+                    && group.as_slice() >= old.group_id.as_deref().unwrap_or_default()
+                {
+                    // KeyPackage израсходован, повтор этого Welcome ничего не даст.
+                    tx.commit()?;
+                    trace("двое позвонили друг другу: наша группа меньше — этот Welcome не нужен");
+                    self.mls.forget(&group)?;
+                    self.supersede(conn_id);
+                    return Ok(());
+                }
+                let conv = storage::upsert_conversation(
+                    &tx,
+                    &hello.name,
+                    &peer,
+                    &hello.root,
+                    &hello.credential.device_id,
+                    group.as_slice(),
+                    address.as_deref(),
+                    // Незнакомец позвонил сам: ждёт принятия в «Запросах».
+                    false,
+                )?;
+                tx.commit()?;
+                self.hit("handshake:joined");
+                self.note_device(&conv, &hello.credential.device_id, emit);
+                self.own_group(&group, &conv);
+                self.bind(conn_id, &conv);
+                emit(EventData::ConversationUpdated(conv.clone()));
+                // Нас знает тот, кто позвонил; ждём его Ping. Проигравшее
+                // соединение закрывает та сторона, что его создала.
+            }
+            Frame::Resumed { aid } => {
+                let address = self.conns[&conn_id].dialed.clone();
+                match storage::conversation_by_aid(&self.conn, &aid)? {
+                    Some(mut conv) => {
+                        if let Some(address) =
+                            address.filter(|a| conv.address.as_deref() != Some(a.as_str()))
+                        {
+                            storage::set_conversation_address(&self.conn, conv.id, &address)?;
+                            conv.address = Some(address);
+                            emit(EventData::ConversationUpdated(conv.clone()));
+                        }
+                        self.bind(conn_id, &conv);
+                        self.challenge(conn_id, &conv)?;
+                    }
+                    // Собеседник нас помнит, а мы его — нет (потеряли базу): просим новый KeyPackage.
+                    None if !self.conns[&conn_id].fresh_asked => {
+                        self.conns
+                            .get_mut(&conn_id)
+                            .expect("проверили выше")
+                            .fresh_asked = true;
+                        let hello = self.hello_frame(true);
+                        self.send(conn_id, hello)?;
+                    }
+                    None => return Err(Error::Net("собеседник не найден по адресу".into())),
+                }
+            }
+            Frame::Mls(wire) => {
+                let Some((group, app)) = self.mls.decrypt(&wire)? else {
+                    return Ok(());
+                };
+                let conv = storage::conversation_by_group(&self.conn, group.as_slice())?
+                    .ok_or_else(|| Error::Net("сообщение из неизвестной группы".into()))?;
+                match app {
+                    App::Text {
+                        id,
+                        text,
+                        edited,
+                        forwarded_from,
+                    } => {
+                        self.hit("recv:decrypted");
+                        let m = storage::insert_incoming(
+                            &self.conn,
+                            conv.id,
+                            &conv.title,
+                            self.now(),
+                            &text,
+                            id,
+                            edited,
+                            forwarded_from.as_deref(),
+                            None,
+                        )?;
+                        self.hit("recv:stored");
+                        // Квитанция нужна и на повтор: без неё отправитель не остановится.
+                        if !self.hit("recv:ack") {
+                            let ack = self.mls.encrypt(&group, &App::Ack { id })?;
+                            self.send(conn_id, Frame::Mls(ack))?;
+                        }
+                        match m {
+                            storage::Received::Added(m) => emit(EventData::MessageAdded(m)),
+                            storage::Received::Edited(m) => emit(EventData::MessageUpdated(m)),
+                            storage::Received::Duplicate => {}
+                        }
+                    }
+                    App::Edit { id, text } => {
+                        if let Some(m) = storage::edit_remote(&self.conn, conv.id, id, &text)? {
+                            emit(EventData::MessageUpdated(m));
+                        }
+                    }
+                    App::File {
+                        id,
+                        text,
+                        name,
+                        image,
+                        len,
+                        key,
+                        nonce,
+                        sha256,
+                    } => {
+                        self.hit("recv:decrypted");
+                        let attachment = Attachment {
+                            name,
+                            size: storage::human_len(len),
+                            kind: if image {
+                                FileKind::Image
+                            } else {
+                                FileKind::Doc
+                            },
+                        };
+                        let received = storage::insert_incoming(
+                            &self.conn,
+                            conv.id,
+                            &conv.title,
+                            self.now(),
+                            &text,
+                            id,
+                            false,
+                            None,
+                            Some(&attachment),
+                        )?;
+                        self.hit("recv:stored");
+                        // Квитанция нужна и на повтор: без неё отправитель не остановится.
+                        if !self.hit("recv:ack") {
+                            let ack = self.mls.encrypt(&group, &App::Ack { id })?;
+                            self.send(conn_id, Frame::Mls(ack))?;
+                        }
+                        match received {
+                            storage::Received::Added(m) => {
+                                storage::insert_file(
+                                    &self.conn, m.id, &key, &nonce, &sha256, len, 0,
+                                )?;
+                                let m = storage::message(&self.conn, m.id)?.ok_or_else(|| {
+                                    Error::NotFound(format!("сообщение {}", m.id))
+                                })?;
+                                emit(EventData::MessageAdded(m));
+                            }
+                            storage::Received::Edited(m) => emit(EventData::MessageUpdated(m)),
+                            storage::Received::Duplicate => {}
+                        }
+                        // Карточка уже у собеседника — качаем сам файл (или дочитываем).
+                        self.pull_files(&conv, conn_id)?;
+                    }
+                    App::Delete { id } => {
+                        if let Some(mid) = storage::delete_remote(&self.conn, conv.id, id)? {
+                            self.forget_file(mid);
+                            emit(EventData::MessageDeleted {
+                                conversation_id: conv.id,
+                                id: mid,
+                            });
+                            emit(EventData::ConversationUpdated(conv.clone()));
+                        }
+                    }
+                    App::Ack { id } => {
+                        if !self.hit("ack:received") {
+                            self.acked(id, emit)?;
+                        }
+                    }
+                    App::Ping { n } => {
+                        // Расшифровал — значит, в группе. Ответ — первым: по нему звонивший
+                        // пометит соединение проверенным и станет раздавать окна файлов,
+                        // которые мы попросим здесь же (в verified).
+                        let pong = self.mls.encrypt(&group, &App::Pong { n })?;
+                        self.send(conn_id, Frame::Mls(pong))?;
+                        self.verified(conn_id, &conv, emit)?;
+                    }
+                    App::Pong { n } => {
+                        let conn = self.conns.get_mut(&conn_id).expect("проверили выше");
+                        if conn.ping == Some(n) {
+                            conn.ping = None;
+                            self.verified(conn_id, &conv, emit)?;
+                        }
+                    }
+                }
+            }
+            // Просьба прислать окно нашего файла и само окно — без MLS: ключ уже внутри.
+            Frame::FileAsk { id, offset } => self.file_window_out(conn_id, id, offset)?,
+            Frame::FileData { id, offset, data } => {
+                self.file_window(conn_id, id, offset, &data, emit)?
+            }
+        }
+        Ok(())
+    }
+
+    /// Собеседник просит окно нашего файла: только свой файл этого чата и только
+    /// проверенному соединению. Одноразовый ключ он уже получил внутри MLS.
+    /// ponytail: окно пишется в сокет синхронно из потока движка (0,5 МиБ — доли
+    /// секунды в локальной сети); отдельный поток записи, если появится медленный
+    /// собеседник, тормозящий остальные события.
+    fn file_window_out(&mut self, conn_id: u64, id: i64, offset: u64) -> Result<()> {
+        let Some(peer) = self
+            .conns
+            .get(&conn_id)
+            .filter(|c| c.verified)
+            .and_then(|c| c.peer.clone())
+        else {
+            return Ok(());
+        };
+        let Some(conv) = storage::conversation_by_aid(&self.conn, &peer)? else {
+            return Ok(());
+        };
+        let (Some(m), Some(f)) = (
+            storage::message(&self.conn, id)?,
+            storage::file_meta(&self.conn, id)?,
+        ) else {
+            // Уже удалён — молчим: собеседник перестанет спрашивать после отказа.
+            return Ok(());
+        };
+        let total = f.len + storage::TAG_LEN;
+        if m.conversation_id != conv.id || !m.out() || offset >= total {
+            return Ok(());
+        }
+        let mut data = vec![0u8; FILE_WINDOW.min(total - offset) as usize];
+        let mut file = std::fs::File::open(self.file_path(id))?;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut data)?;
+        self.send(conn_id, Frame::FileData { id, offset, data })
+    }
+
+    /// Окно шифротекста от собеседника: дописывается в локальную копию, затем
+    /// запрос следующего; в конце — расшифровка и сверка хэша открытого файла.
+    fn file_window(
+        &mut self,
+        conn_id: u64,
+        remote_id: i64,
+        offset: u64,
+        data: &[u8],
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<()> {
+        let Some(peer) = self.conns.get(&conn_id).and_then(|c| c.peer.clone()) else {
+            return Ok(());
+        };
+        let Some(conv) = storage::conversation_by_aid(&self.conn, &peer)? else {
+            return Ok(());
+        };
+        let Some(mid) = storage::message_by_remote(&self.conn, conv.id, remote_id)? else {
+            return Ok(());
+        };
+        self.pulling.remove(&mid);
+        let Some(f) = storage::file_meta(&self.conn, mid)? else {
+            return Ok(());
+        };
+        let total = f.len + storage::TAG_LEN;
+        // Не наше окно (повтор, сбой) — молча: правильный запрос уйдёт снова.
+        if f.got < 0
+            || offset != f.got as u64
+            || data.is_empty()
+            || offset + data.len() as u64 > total
+        {
+            return Ok(());
+        }
+        // Обрыв мог оставить на диске больше, чем записано в базе, — лишнее отрезаем.
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(self.file_path(mid))?;
+        if file.metadata()?.len() != offset {
+            file.set_len(offset)?;
+        }
+        file.write_all(data)?;
+        let got = offset + data.len() as u64;
+        self.hit("file:window");
+        if got < total {
+            storage::set_file_got(&self.conn, mid, got as i64)?;
+            self.emit_file(mid, emit);
+            return self.send(
+                conn_id,
+                Frame::FileAsk {
+                    id: remote_id,
+                    offset: got,
+                },
+            );
+        }
+        let ready = match self.open_file(mid, &f) {
+            Ok(_) => true,
+            Err(e) => {
+                eprintln!("nodus: файл не прошёл проверку: {e}");
+                false
+            }
+        };
+        storage::set_file_got(&self.conn, mid, if ready { got as i64 } else { -1 })?;
+        self.emit_file(mid, emit);
+        Ok(())
+    }
+
+    fn file_path(&self, message_id: i64) -> PathBuf {
+        self.files
+            .join(format!("{}{message_id}.bin", self.file_prefix))
+    }
+
+    fn forget_file(&self, message_id: i64) {
+        let _ = std::fs::remove_file(self.file_path(message_id));
+    }
+
+    fn emit_file(&self, message_id: i64, emit: &mut impl FnMut(EventData)) {
+        if let Ok(Some(m)) = storage::message(&self.conn, message_id) {
+            emit(EventData::MessageUpdated(m));
+        }
+    }
+
+    /// Расшифровать локальную копию и сверить хэш: чужой или битый файл не покажем.
+    fn open_file(&self, message_id: i64, f: &storage::FileMeta) -> Result<Vec<u8>> {
+        let wire = std::fs::read(self.file_path(message_id))?;
+        if wire.len() as u64 != f.len + storage::TAG_LEN {
+            return Err(Error::Invalid("файл скачан не полностью".into()));
+        }
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&f.key));
+        let plain = cipher
+            .decrypt(Nonce::from_slice(&f.nonce), wire.as_slice())
+            .map_err(|_| Error::Invalid("ключ файла не подошёл".into()))?;
+        if Sha256::digest(&plain).as_slice() != f.sha256.as_slice() {
+            return Err(Error::Invalid("хэш файла не сошёлся".into()));
+        }
+        Ok(plain)
+    }
+
+    /// Незаконченные вложения чата: по одному окну в полёте на файл.
+    fn pull_files(&mut self, conv: &Conversation, conn_id: u64) -> Result<()> {
+        for m in storage::pending_files(&self.conn, conv.id)? {
+            if self.pulling.contains(&m.id) {
+                continue;
+            }
+            let (Some(remote), Some(f)) = (
+                storage::remote_id(&self.conn, m.id)?,
+                storage::file_meta(&self.conn, m.id)?,
+            ) else {
+                continue;
+            };
+            self.pulling.insert(m.id);
+            self.send(
+                conn_id,
+                Frame::FileAsk {
+                    id: remote,
+                    offset: f.got as u64,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn closed(&mut self, conn_id: u64, emit: &mut impl FnMut(EventData)) {
+        let Some(conn) = self.conns.remove(&conn_id) else {
+            return;
+        };
+        // Запросы окон уходили по этому соединению — их придётся повторить.
+        self.pulling.clear();
+        // Другое соединение с ним живо: ошибки и «не в сети» — не про это.
+        let any_other = conn
+            .aid()
+            .is_some_and(|aid| self.conns.values().any(|c| !c.superseded && c.owns(aid)));
+        // Звонили сами, а рукопожатия не вышло — пользователь должен узнать.
+        if !conn.verified
+            && !conn.superseded
+            && !any_other
+            && let Some(address) = &conn.dialed
+        {
+            emit(EventData::Failed(format!(
+                "Собеседник по адресу {address} не ответил"
+            )));
+        }
+        trace(format!(
+            "соединение {conn_id}: закрыто (проверен = {})",
+            conn.verified
+        ));
+        let _ = conn.writer.shutdown(Shutdown::Both);
+        if let Some(peer) = &conn.peer
+            && let Ok(Some(conv)) = storage::conversation_by_aid(&self.conn, peer)
+        {
+            // «Отправлено» означало живое соединение — его нет: снова ждут отправки.
+            if conn.verified
+                && let Ok(unsent) = storage::unsend_outbox(&self.conn, conv.id)
+            {
+                for m in unsent {
+                    emit(EventData::MessageUpdated(m));
+                }
+            }
+            // «В сети» остаётся, пока живо другое проверенное соединение с ним.
+            let online = conn.aid().is_some_and(|aid| {
+                self.conns
+                    .values()
+                    .any(|c| !c.superseded && c.verified && c.owns(aid))
+            });
+            if !online {
+                self.online(&conv, false, emit);
+            }
+        }
+    }
+
+    /// Ключи собеседника из его кадра: креденшел читается и подписан корневым
+    /// ключом из того же кадра, AID — хэш этого ключа и совпадает с тем, под
+    /// которым он представился; сохранённый корневой ключ контакта — тот же.
+    /// Отказ — соединение закрывается (`frame`).
+    fn check_peer(
+        &mut self,
+        aid: &[u8],
+        root: &[u8],
+        credential: &[u8],
+    ) -> Result<DeviceCredential> {
+        let reject = |what: &str| {
+            Error::Net(format!(
+                "собеседник представился с неверными ключами: {what}"
+            ))
+        };
+        let credential =
+            DeviceCredential::decode(credential).map_err(|_| reject("креденшел не читается"))?;
+        let root: [u8; 32] = root
+            .try_into()
+            .map_err(|_| reject("корневой ключ не 32 байта"))?;
+        nodus_protocol::verify_credential(&credential, &root)
+            .map_err(|e| reject(&e.to_string()))?;
+        if credential.aid != aid {
+            return Err(reject("AID не тот, что в креденшле"));
+        }
+        if let Some(conv) = storage::conversation_by_aid(&self.conn, aid)?
+            && conv.peer_root.as_deref() != Some(root.as_slice())
+        {
+            return Err(reject("другой корневой ключ, чем сохранённый"));
+        }
+        Ok(credential)
+    }
+
+    /// У контакта другое устройство, чем при знакомстве: ключи верные (креденшел
+    /// подписан тем же корневым ключом), но пользователю стоит знать.
+    fn note_device(&self, conv: &Conversation, device_id: &[u8], emit: &mut impl FnMut(EventData)) {
+        if conv.peer_device.as_deref() != Some(device_id) {
+            emit(EventData::Notice(format!(
+                "У «{}» другое устройство, чем при знакомстве",
+                conv.title
+            )));
+        }
+    }
+
+    /// «Информация о контакте».
+    fn contact(&self, conversation_id: i64) -> Result<ContactInfo> {
+        let conv = storage::conversation(&self.conn, conversation_id)?
+            .ok_or_else(|| Error::NotFound(format!("чат {conversation_id}")))?;
+        let peer_aid = conv.peer_aid.as_deref().unwrap_or_default();
+        Ok(ContactInfo {
+            conversation_id,
+            title: conv.title,
+            online: conv
+                .peer_aid
+                .as_ref()
+                .is_some_and(|aid| self.conn_for(aid).is_some()),
+            short_id: crate::identity::short_id(peer_aid),
+            safety_code: crate::identity::safety_code(&self.mls.aid, peer_aid),
+            device: conv
+                .peer_device
+                .as_deref()
+                .map(crate::identity::short_id)
+                .unwrap_or_default(),
+            address: conv.address,
+            trust: conv.trust,
+            blocked: conv.blocked,
+        })
+    }
+
+    fn send(&mut self, conn_id: u64, frame: Frame) -> Result<()> {
+        let conn = self
+            .conns
+            .get_mut(&conn_id)
+            .ok_or_else(|| Error::Net("соединение закрыто".into()))?;
+        net::write(&mut conn.writer, &frame).map_err(net_err)
+    }
+
+    /// Проверенное соединение с собеседником.
+    fn conn_for(&self, aid: &[u8]) -> Option<u64> {
+        self.conns
+            .iter()
+            .find(|(_, c)| c.verified && !c.superseded && c.peer.as_deref() == Some(aid))
+            .map(|(id, _)| *id)
+    }
+
+    /// Соединение есть, но рукопожатие ещё не дошло до проверки.
+    fn conn_pending(&self, aid: &[u8]) -> bool {
+        self.conns
+            .values()
+            .any(|c| !c.superseded && c.peer.as_deref() == Some(aid))
+    }
+
+    /// Ping звонящего: ответ доказывает, что собеседник владеет ключами группы.
+    fn challenge(&mut self, conn_id: u64, conv: &Conversation) -> Result<()> {
+        let group = GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default());
+        let n = self.now();
+        let ping = self.mls.encrypt(&group, &App::Ping { n })?;
+        self.conns.get_mut(&conn_id).expect("соединение есть").ping = Some(n);
+        self.send(conn_id, Frame::Mls(ping))
+    }
+
+    fn verified(
+        &mut self,
+        conn_id: u64,
+        conv: &Conversation,
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<()> {
+        let conn = self.conns.get_mut(&conn_id).expect("соединение есть");
+        let first = !conn.verified;
+        conn.verified = true;
+        if first {
+            self.online(conv, true, emit);
+            self.flush(conv, emit)?;
+            // Дочитать вложения, оборванные прошлым соединением.
+            self.pull_files(conv, conn_id)?;
+        }
+        Ok(())
+    }
+
+    /// Соединение принадлежит собеседнику этого чата.
+    fn bind(&mut self, conn_id: u64, conv: &Conversation) {
+        self.own_group(
+            &GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default()),
+            conv,
+        );
+        if let Some(conn) = self.conns.get_mut(&conn_id) {
+            conn.peer = conv.peer_aid.clone();
+            conn.hello = None;
+        }
+    }
+
+    /// Старая группа того же чата больше не нужна.
+    fn own_group(&mut self, group: &GroupId, conv: &Conversation) {
+        self.groups.retain(|_, id| *id != conv.id);
+        self.groups.insert(group.clone(), conv.id);
+    }
+
+    fn online(&self, conv: &Conversation, online: bool, emit: &mut impl FnMut(EventData)) {
+        emit(EventData::Presence {
+            conversation_id: conv.id,
+            online,
+        });
+    }
+
+    /// Своё сообщение: строка в базе и место в очереди — в одной транзакции, затем
+    /// по проводу. Не ушло — останется в очереди и уйдёт при следующем соединении.
+    fn send_message(
+        &mut self,
+        conversation_id: i64,
+        text: &str,
+        reply_to: Option<i64>,
+        forwarded_from: Option<&str>,
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<Message> {
+        let mut conv = storage::conversation(&self.conn, conversation_id)?
+            .ok_or_else(|| Error::NotFound(format!("чат {conversation_id}")))?;
+        if conv.blocked {
+            return Err(Error::Invalid(format!(
+                "«{}» заблокирован — разблокируйте, чтобы писать",
+                conv.title
+            )));
+        }
+        // Ответить незнакомцу — значит принять его.
+        if !conv.accepted {
+            conv = storage::accept_request(&self.conn, conv.id)?;
+            emit(EventData::ConversationUpdated(conv.clone()));
+        }
+        if !conv.is_secured() {
+            let m = insert_outgoing(
+                &self.conn,
+                conversation_id,
+                text,
+                reply_to,
+                forwarded_from,
+                self.now(),
+                None,
+            )?;
+            emit(EventData::MessageAdded(m.clone()));
+            return Ok(m);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let m = insert_outgoing(
+            &tx,
+            conversation_id,
+            text,
+            reply_to,
+            forwarded_from,
+            self.now(),
+            None,
+        )?;
+        storage::set_outbox_state(&tx, m.id, OutboxState::Encrypted)?;
+        tx.commit()?;
+        let m = storage::message(&self.conn, m.id)?
+            .ok_or_else(|| Error::NotFound(format!("сообщение {}", m.id)))?;
+        emit(EventData::MessageAdded(m.clone()));
+        self.hit("send:stored");
+        self.dispatch(&conv, &m, emit)?;
+        Ok(m)
+    }
+
+    /// Вложение: открытый файл шифруется одноразовым ключом и ложится на диск тем
+    /// же шифротекстом, что по проводу; ключ приезжает собеседнику внутри MLS, а
+    /// сам файл он качает окнами. Дальше — как текст: сообщение в очереди.
+    fn send_file(
+        &mut self,
+        conversation_id: i64,
+        name: String,
+        plain: &[u8],
+        text: &str,
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<Message> {
+        if plain.is_empty() {
+            return Err(Error::Invalid("файл пуст".into()));
+        }
+        if plain.len() as u64 > MAX_FILE {
+            return Err(Error::Invalid(format!(
+                "файл больше {} МиБ",
+                MAX_FILE / (1024 * 1024)
+            )));
+        }
+        let mut conv = storage::conversation(&self.conn, conversation_id)?
+            .ok_or_else(|| Error::NotFound(format!("чат {conversation_id}")))?;
+        if conv.blocked {
+            return Err(Error::Invalid(format!(
+                "«{}» заблокирован — разблокируйте, чтобы писать",
+                conv.title
+            )));
+        }
+        if !conv.accepted {
+            conv = storage::accept_request(&self.conn, conv.id)?;
+            emit(EventData::ConversationUpdated(conv.clone()));
+        }
+        let (mut key, mut nonce) = ([0u8; 32], [0u8; 12]);
+        getrandom::fill(&mut key).map_err(|e| Error::Invalid(format!("ключ файла: {e}")))?;
+        getrandom::fill(&mut nonce).map_err(|e| Error::Invalid(format!("nonce файла: {e}")))?;
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
+        let mut wire = cipher
+            .encrypt(Nonce::from_slice(&nonce), plain)
+            .map_err(|e| Error::Invalid(format!("шифрование файла: {e}")))?;
+        let sha256 = Sha256::digest(plain).to_vec();
+        let lower = name.to_lowercase();
+        let kind = if ["png", "jpg", "jpeg", "gif", "webp", "bmp"]
+            .iter()
+            .any(|ext| lower.ends_with(&format!(".{ext}")))
+        {
+            FileKind::Image
+        } else {
+            FileKind::Doc
+        };
+        let attachment = Attachment {
+            name,
+            size: storage::human_len(plain.len() as u64),
+            kind,
+        };
+        let tx = self.conn.unchecked_transaction()?;
+        let m = insert_outgoing(
+            &tx,
+            conversation_id,
+            text,
+            None,
+            None,
+            self.now(),
+            Some(&attachment),
+        )?;
+        storage::insert_file(
+            &tx,
+            m.id,
+            &key,
+            &nonce,
+            &sha256,
+            plain.len() as u64,
+            // Своё вложение целиком на диске — как шифротекст.
+            (plain.len() as u64 + storage::TAG_LEN) as i64,
+        )?;
+        if conv.is_secured() {
+            storage::set_outbox_state(&tx, m.id, OutboxState::Encrypted)?;
+        }
+        tx.commit()?;
+        let path = self.file_path(m.id);
+        if let Err(e) = std::fs::write(&path, &wire) {
+            let _ = storage::delete(&self.conn, m.id);
+            return Err(e.into());
+        }
+        wire.fill(0);
+        let m = storage::message(&self.conn, m.id)?
+            .ok_or_else(|| Error::NotFound(format!("сообщение {}", m.id)))?;
+        emit(EventData::MessageAdded(m.clone()));
+        self.hit("send:stored");
+        if conv.is_secured() {
+            self.dispatch(&conv, &m, emit)?;
+        }
+        Ok(m)
+    }
+
+    /// Сообщение записано: по соединению, когда рукопожатие дошло до проверки;
+    /// звонком по адресу — когда собеседник не в сети.
+    fn dispatch(
+        &mut self,
+        conv: &Conversation,
+        m: &Message,
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<()> {
+        match conv.peer_aid.as_ref().and_then(|aid| self.conn_for(aid)) {
+            Some(conn_id) => {
+                let wire = self.ciphertext(conv, m)?;
+                match self.send(conn_id, Frame::Mls(wire)) {
+                    Ok(()) => {
+                        self.hit("send:written");
+                        self.sent(m.id, emit)?;
+                    }
+                    Err(e) => {
+                        eprintln!("nodus: сообщение не ушло: {e}");
+                        self.closed(conn_id, emit);
+                    }
+                }
+            }
+            // Рукопожатие идёт: сообщение уйдёт, как пока собеседник проверен.
+            None if conv
+                .peer_aid
+                .as_ref()
+                .is_some_and(|aid| self.conn_pending(aid)) => {}
+            None => match conv.address.as_deref() {
+                Some(address) => self.dial(address),
+                None => emit(EventData::Failed(
+                    "Собеседник не в сети, и его адрес неизвестен".into(),
+                )),
+            },
+        }
+        Ok(())
+    }
+
+    /// Шифротекст сообщения для чата: тот же текст — тот же смысл на том конце;
+    /// у вложения вместо текста — имя, размер и одноразовый ключ файла.
+    fn ciphertext(&mut self, conv: &Conversation, m: &Message) -> Result<Vec<u8>> {
+        let group = GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default());
+        let app = match storage::file_meta(&self.conn, m.id)? {
+            Some(f) => App::File {
+                id: m.id,
+                text: m.text.clone(),
+                name: m
+                    .attachment
+                    .as_ref()
+                    .map_or("", |a| a.name.as_str())
+                    .to_owned(),
+                image: m
+                    .attachment
+                    .as_ref()
+                    .is_some_and(|a| a.kind == FileKind::Image),
+                len: f.len,
+                key: f.key,
+                nonce: f.nonce,
+                sha256: f.sha256,
+            },
+            None => App::Text {
+                id: m.id,
+                text: m.text.clone(),
+                edited: m.edited,
+                forwarded_from: m.forwarded_from.clone(),
+            },
+        };
+        self.mls.encrypt(&group, &app)
+    }
+
+    /// Сообщение ещё не доставлено (или сдано): снова в очереди, счётчик
+    /// попыток с нуля; уходит при первом же соединении.
+    fn requeue(&mut self, m: &Message, emit: &mut impl FnMut(EventData)) -> Result<()> {
+        let Some(conv) = storage::conversation(&self.conn, m.conversation_id)? else {
+            return Ok(());
+        };
+        if !conv.is_secured() {
+            return Ok(());
+        }
+        storage::requeue_outbox(&self.conn, m.id)?;
+        if let Some(m) = storage::message(&self.conn, m.id)? {
+            emit(EventData::MessageUpdated(m));
+        }
+        self.flush(&conv, emit)
+    }
+
+    /// Всё, что ещё не подтверждено, — по соединению; повторы собеседник
+    /// отбрасывает по номеру сообщения и подтверждает снова.
+    fn flush(&mut self, conv: &Conversation, emit: &mut impl FnMut(EventData)) -> Result<()> {
+        let Some(aid) = &conv.peer_aid else {
+            return Ok(());
+        };
+        let Some(conn_id) = self.conn_for(aid) else {
+            return Ok(());
+        };
+        for id in storage::pending_outbox(&self.conn, conv.id)? {
+            let Some(m) = storage::message(&self.conn, id)? else {
+                continue;
+            };
+            self.transmit(conv, &m, conn_id)?;
+            self.hit("send:written");
+            self.sent(id, emit)?;
+        }
+        Ok(())
+    }
+
+    /// Наступил срок повтора: по живому соединению — ещё раз новым шифротекстом
+    /// (квитанция могла потеряться), после MAX_ATTEMPTS — «не отправлено».
+    fn retry_due(&mut self, emit: &mut impl FnMut(EventData)) -> Result<()> {
+        if !self.conns.values().any(|c| c.verified) {
+            return Ok(());
+        }
+        for (id, conversation_id, attempts) in storage::due_outbox(&self.conn, self.now())? {
+            let conv = storage::conversation(&self.conn, conversation_id)?;
+            let Some(conn_id) = conv
+                .as_ref()
+                .and_then(|c| c.peer_aid.as_ref())
+                .and_then(|aid| self.conn_for(aid))
+            else {
+                continue;
+            };
+            let Some(m) = storage::message(&self.conn, id)? else {
+                continue;
+            };
+            if attempts >= MAX_ATTEMPTS {
+                storage::expire_outbox(&self.conn, id)?;
+                emit(EventData::MessageUpdated(
+                    storage::message(&self.conn, id)?.unwrap_or(m),
+                ));
+                continue;
+            }
+            if self
+                .transmit(conv.as_ref().expect("чат есть"), &m, conn_id)
+                .is_err()
+            {
+                self.closed(conn_id, emit);
+                return Ok(());
+            }
+            self.sent(id, emit)?;
+        }
+        Ok(())
+    }
+
+    /// Шифротекст сообщения — всегда свежий: OpenMLS не расшифровывает повтор
+    /// того же (секрет поколения удаляется при использовании), поэтому
+    /// шифротекст в базе не хранится, а при повторе создаётся заново.
+    fn transmit(&mut self, conv: &Conversation, m: &Message, conn_id: u64) -> Result<()> {
+        let wire = self.ciphertext(conv, m)?;
+        self.send(conn_id, Frame::Mls(wire))
+    }
+
+    fn now(&self) -> i64 {
+        now_ms()
+            + self
+                .knobs
+                .clock_offset_ms
+                .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Точка сбоя: паника, если назначена; `false` — шаг в ней пропускают.
+    fn hit(&self, point: &str) -> bool {
+        self.knobs.hit(point)
+    }
+
+    /// Чат изменился — обновлённая строка в ответ и событием.
+    fn touch(&mut self, conversation_id: i64, emit: &mut impl FnMut(EventData)) -> Result<Reply> {
+        let conv = storage::conversation(&self.conn, conversation_id)?
+            .ok_or_else(|| Error::NotFound(format!("чат {conversation_id}")))?;
+        emit(EventData::ConversationUpdated(conv.clone()));
+        Ok(Reply::Conversation(conv))
+    }
+
+    /// Правка (`edit`) или удаление своего сообщения, которое уже у собеседника,
+    /// уходит ему же внутрь MLS.
+    /// ponytail: только при живом проверенном соединении; офлайн правка остаётся
+    /// локальной, пока не появится стойкая очередь (M4).
+    fn sync_change(
+        &mut self,
+        m: &Message,
+        edit: bool,
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<()> {
+        let Some(conv) = storage::conversation(&self.conn, m.conversation_id)? else {
+            return Ok(());
+        };
+        // Правка недоставленного уже вернула сообщение в очередь (requeue);
+        // удаление уходит всегда — на том конце сообщения может не быть.
+        if !conv.is_secured()
+            || (edit
+                && !matches!(
+                    m.state,
+                    Some(OutboxState::SentToPeer | OutboxState::AckedByRecipient)
+                ))
+        {
+            return Ok(());
+        }
+        let Some(conn_id) = conv.peer_aid.as_ref().and_then(|aid| self.conn_for(aid)) else {
+            return Ok(());
+        };
+        let group = GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default());
+        let app = if edit {
+            App::Edit {
+                id: m.id,
+                text: m.text.clone(),
+            }
+        } else {
+            App::Delete { id: m.id }
+        };
+        let wire = self.mls.encrypt(&group, &app)?;
+        if self.send(conn_id, Frame::Mls(wire)).is_err() {
+            self.closed(conn_id, emit);
+        }
+        Ok(())
+    }
+
+    /// Записано в сокет: ждёт квитанции до «пауза × 2^попытки», затем повтор.
+    fn sent(&mut self, id: i64, emit: &mut impl FnMut(EventData)) -> Result<()> {
+        let timeout = self
+            .knobs
+            .ack_timeout_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if storage::mark_sent(&self.conn, id, self.now(), timeout)?
+            && let Some(m) = storage::message(&self.conn, id)?
+        {
+            emit(EventData::MessageUpdated(m));
+        }
+        Ok(())
+    }
+
+    fn acked(&mut self, id: i64, emit: &mut impl FnMut(EventData)) -> Result<()> {
+        if storage::set_outbox_state(&self.conn, id, OutboxState::AckedByRecipient)?
+            && let Some(m) = storage::message(&self.conn, id)?
+        {
+            emit(EventData::MessageUpdated(m));
+        }
+        Ok(())
+    }
+}
+
+/// Приставка имён файлов профиля — случайная, живёт в базе: после падения
+/// недокачанный файл лежит под тем же именем и дописывается, а не плодит сироту.
+fn file_prefix(conn: &rusqlite::Connection) -> String {
+    let known = storage::read_settings(conn)
+        .ok()
+        .and_then(|s| s.get("files.prefix").cloned());
+    if let Some(prefix) = known.filter(|p| p.len() == 12) {
+        return prefix;
+    }
+    let mut b = [0u8; 6];
+    let _ = getrandom::fill(&mut b);
+    let prefix: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    if let Err(e) = storage::set_setting(conn, "files.prefix", &prefix) {
+        eprintln!("nodus: приставка файлов не сохранена: {e}");
+    }
+    prefix
+}
+
+/// Убрать наши файлы, на которые больше нет сообщения (удалено, а файл остался
+/// из-за падения).
+fn gc_files(conn: &rusqlite::Connection, dir: &std::path::Path, prefix: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(id) = name
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(".bin"))
+            .and_then(|id| id.parse::<i64>().ok())
+        else {
+            continue;
+        };
+        if !matches!(storage::file_meta(conn, id), Ok(Some(_))) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Адрес в локальной сети: маршрут «наружу» без отправки пакетов (UDP
+/// `connect` только выбирает интерфейс).
+fn lan_ip() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("10.255.255.255:9").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    // Петлевые и link-local (у них зона `%en0`) в ссылку не пишем.
+    let link_local = matches!(ip, std::net::IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80);
+    (!ip.is_loopback() && !link_local).then_some(ip)
+}
+
+/// `host:port`; без хоста — этот же компьютер. Таймаут — 3 с на адрес.
+fn dial(address: &str) -> io::Result<TcpStream> {
+    let bad = |msg: &str| io::Error::new(io::ErrorKind::InvalidInput, msg);
+    let address = address.trim();
+    let (host, port) = address
+        .rsplit_once(':')
+        .ok_or_else(|| bad("нужно «адрес:порт», например 127.0.0.1:4881"))?;
+    let port: u16 = port.trim().parse().map_err(|_| bad("порт — число"))?;
+    let host = host.trim();
+    let host = if host.is_empty() { "127.0.0.1" } else { host };
+    let mut last = None;
+    let addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()?
+        .filter(|a| !a.ip().is_unspecified())
+        .collect();
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| bad("адрес не разрешается")))
+}
+
+/// Ошибка сокета словами, понятными пользователю.
+fn human_io(e: &io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::ConnectionRefused => "никто не отвечает (порт закрыт?)".to_owned(),
+        io::ErrorKind::TimedOut => "время ожидания истекло".to_owned(),
+        io::ErrorKind::InvalidInput => e.to_string(),
+        _ => e.to_string(),
+    }
+}

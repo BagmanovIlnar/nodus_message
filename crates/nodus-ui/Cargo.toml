@@ -1,0 +1,23 @@
+[package]
+name = "nodus-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Nodus desktop UI (iced 0.14, вид как в Telegram Desktop)"
+
+[[bin]]
+name = "nodus"
+path = "src/main.rs"
+
+[dependencies]
+iced.workspace = true
+nodus-core = { path = "../nodus-core" }
+nodus-protocol = { path = "../nodus-protocol" }
+image.workspace = true
+rqrr.workspace = true
+rfd.workspace = true
+jiff = "1.0.3"
+
+[dev-dependencies]
+tokio.workspace = true

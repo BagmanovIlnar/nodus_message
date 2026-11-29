@@ -1,0 +1,6 @@
+target/
+.DS_Store
+# cargo-fuzz: свои target, корпус и артефакты.
+crates/nodus-protocol/fuzz/target/
+crates/nodus-protocol/fuzz/corpus/
+crates/nodus-protocol/fuzz/artifacts/

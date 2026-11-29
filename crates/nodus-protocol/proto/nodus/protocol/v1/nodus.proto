@@ -1,0 +1,191 @@
+// Nodus Wire Protocol v1 — транспортные структуры (NWP §17, baseline §4–6).
+//
+// Protobuf — только транспорт. Подписи считаются по каноническим preimage
+// (crates/nodus-protocol/src/preimage.rs), никогда по байтам protobuf.
+// Удалённые номера и имена полей — резерв; новые поля — только новые номера (NWP §18).
+
+syntax = "proto3";
+
+package nodus.protocol.v1;
+
+// === Конверт (baseline §4–5) ===
+
+// Подписанный конверт. Полезная нагрузка непрозрачна: MLS-шифртекст для
+// содержимого сообщений, типизированный control — только где разрешено.
+message Envelope {
+  EnvelopeHeader header = 1;
+  bytes payload = 2;       // ≤ 1 МиБ
+  bytes signature = 3;     // Ed25519 ключом устройства отправителя, 64 байта
+}
+
+// Значения полей обязаны совпадать с подписанным preimage.
+message EnvelopeHeader {
+  uint32 protocol_version = 1;
+  bytes envelope_id = 2;         // 16 байт, случайный; идемпотентность = (device, envelope_id)
+  bytes sender_aid = 3;          // 32 байта
+  bytes sender_device_id = 4;    // 16 байт
+  uint64 created_at_ms = 5;
+  uint64 expires_at_ms = 6;      // 0 — без срока
+  RecipientKind recipient_kind = 7;
+  bytes recipient_id = 8;        // AID (32) для DIRECT, ID группы (16) для GROUP
+  PayloadKind payload_kind = 9;
+  uint32 payload_length = 10;    // == payload.len()
+  bytes payload_hash = 11;       // SHA-256(payload)
+  uint32 flags = 12;
+}
+
+enum RecipientKind {
+  RECIPIENT_UNSPECIFIED = 0;
+  RECIPIENT_DIRECT = 1;
+  RECIPIENT_GROUP = 2;
+}
+
+enum PayloadKind {
+  PAYLOAD_UNSPECIFIED = 0;
+  PAYLOAD_MLS_MESSAGE = 1;
+  PAYLOAD_RECEIPT = 2;
+  PAYLOAD_CONTROL = 3;
+  PAYLOAD_ATTACHMENT_CHUNK = 4;
+  PAYLOAD_SYNC = 5;
+}
+
+// === Личность и устройства (baseline §3) ===
+
+// Креденшел устройства: корневой ключ аккаунта разрешает устройство.
+// Подпись корневым ключом — по preimage `NODUS-DEVICE-CREDENTIAL-v1\0 || …`.
+message DeviceCredential {
+  uint32 protocol_version = 1;
+  bytes aid = 2;             // 32
+  bytes device_id = 3;       // 16
+  bytes device_pk = 4;       // 32, Ed25519
+  uint64 issued_at_s = 5;
+  uint64 expiry_s = 6;       // 0 — без срока
+  bytes serial = 7;          // 16
+  uint64 capabilities = 8;
+  bytes signature = 9;       // Ed25519 корневым ключом, 64 байта
+}
+
+// Отзыв устройства — подписанное корневым ключом заявление.
+message DeviceRevocation {
+  bytes aid = 1;
+  bytes device_id = 2;
+  bytes serial = 3;          // серия отзываемого креденшела
+  uint64 revoked_at_s = 4;
+  uint32 reason_code = 5;    // информационный
+  bytes signature = 6;
+}
+
+// === Приглашение ===
+
+// Всё, что нужно, чтобы проверить аккаунт приглашающего и позвонить ему:
+// `nodus://invite#<base64url-без-паддинга>(protobuf Invite)`. Отдельной подписи
+// нет: AID — хэш корневого ключа, креденшелы подписаны этим корневым ключом.
+// Имя и адреса — неподписанные подсказки: подменённый адрес приведёт к чужому
+// слушателю, который не докажет владение ключом устройства.
+message Invite {
+  uint32 protocol_version = 1;
+  string name = 2;                   // ≤ 64 знаков, без управляющих символов
+  bytes account_pk = 3;              // 32, корневой открытый ключ
+  repeated DeviceCredential credentials = 4;  // 1–8
+  repeated string addresses = 5;     // 1–8 подсказок «host:port»
+  uint64 created_at_ms = 6;
+}
+
+// === Рукопожатие (baseline §6) ===
+
+message Hello {
+  uint32 version_min = 1;
+  uint32 version_max = 2;
+  bytes aid = 3;
+  bytes device_id = 4;
+  DeviceCredential credential = 5;
+  bytes revocations_digest = 6;   // SHA-256, advisory
+  repeated string features = 7;   // стабильные lowercase-ASCII имена
+  uint32 max_envelope = 8;
+  uint32 max_frame = 9;
+  bytes nonce = 10;               // 32 байта, CSPRNG, без повторов
+  uint64 timestamp_ms = 11;
+  bytes connection_id = 12;       // 16 байт
+  bytes signature = 13;           // Ed25519 ключом устройства по preimage `NODUS-HELLO-v1\0 || …`
+}
+
+message HelloAck {
+  uint32 version = 1;
+  bytes aid = 2;
+  bytes device_id = 3;
+  DeviceCredential credential = 4;
+  bytes nonce = 5;                // 32 байта
+  bytes initiator_nonce = 6;      // эхо nonce инициатора
+  bytes initiator_connection_id = 7;
+  repeated string features = 8;   // пересечение
+  uint64 timestamp_ms = 9;
+  bytes signature = 10;
+}
+
+// Подписанный вызов nonce: доказывает владение ключом устройства и связывает
+// транскрипт. Подпись — по preimage `NODUS-CHALLENGE-v1\0 || SHA256(preimage Hello
+// инициатора) || SHA256(preimage Hello ответчика)`; решение внесено в NWP §0.
+message Challenge {
+  bytes signature = 1;
+}
+
+// === Квитанции и управление ===
+
+// Ездит в конверте с payload_kind = PAYLOAD_RECEIPT; относится к envelope_id
+// полученного конверта. Содержимое сообщений не раскрывает (ADR-015).
+message Receipt {
+  bytes envelope_id = 1;
+  ReceiptKind kind = 2;
+  uint64 at_ms = 3;
+}
+
+enum ReceiptKind {
+  RECEIPT_UNSPECIFIED = 0;
+  RECEIPT_DELIVERED = 1;
+  RECEIPT_READ = 2;
+}
+
+// Типизированная полезная нагрузка там, где она разрешена. Правки и удаления
+// меняют содержание сообщения — они ездят внутри MLS, а не здесь.
+message Control {
+  oneof body {
+    Ping ping = 1;
+    Pong pong = 2;
+    Error error = 3;
+  }
+}
+
+message Ping {
+  uint32 n = 1;
+}
+
+message Pong {
+  uint32 n = 1;
+}
+
+message Error {
+  ErrorCode code = 1;
+  bool retryable = 2;
+  uint32 retry_after_s = 3;  // ограничено; 0 — не задано
+}
+
+// NWP §15. Без свободного текста — только код.
+enum ErrorCode {
+  ERROR_UNSPECIFIED = 0;
+  UNSUPPORTED_VERSION = 1;
+  UNSUPPORTED_PACKET_TYPE = 2;
+  INVALID_ENVELOPE = 3;
+  INVALID_SIGNATURE = 4;
+  IDENTITY_REJECTED = 5;
+  DEVICE_REVOKED = 6;
+  FEATURE_NOT_NEGOTIATED = 7;
+  RATE_LIMITED = 8;
+  QUOTA_EXCEEDED = 9;
+  PAYLOAD_TOO_LARGE = 10;
+  MESSAGE_EXPIRED = 11;
+  MLS_EPOCH_MISMATCH = 12;
+  MLS_PROCESSING_FAILED = 13;
+  ATTACHMENT_INTEGRITY_FAILED = 14;
+  TEMPORARY_UNAVAILABLE = 15;
+  PERMISSION_DENIED = 16;
+}

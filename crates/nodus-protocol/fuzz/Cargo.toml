@@ -1,0 +1,33 @@
+# cargo-fuzz: вне workspace (nightly + санитайзеры). Запуск из crates/nodus-protocol:
+#   cargo +nightly fuzz run framing  -- -max_total_time=600
+#   cargo +nightly fuzz run envelope -- -max_total_time=600
+[package]
+name = "nodus-protocol-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Своя мини-рабочая область (nightly, санитайзеры) — вне общей.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+prost = "0.14.6"
+nodus-protocol = { path = ".." }
+
+[[bin]]
+name = "framing"
+path = "fuzz_targets/framing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "envelope"
+path = "fuzz_targets/envelope.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,32 @@
+[package]
+name = "nodus-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Ядро Nodus: локальное хранилище, модель, команды и события (без UI и сети)"
+
+[dependencies]
+openmls = "0.9.2"
+openmls_basic_credential = "0.6.0"
+openmls_rust_crypto = "0.6.0"
+openmls_sqlite_storage = "0.3.0"
+openmls_traits = "0.6.0"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+sha2 = "0.10"
+refinery = { version = "0.9", default-features = false, features = ["rusqlite"] }
+rusqlite.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+dirs = "6"
+getrandom = "0.4"
+keyring = "4"
+thiserror = "2"
+ed25519-dalek = "2"
+nodus-protocol = { path = "../nodus-protocol" }
+prost = "0.14.6"
+chacha20poly1305 = "0.10"
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["rt"] }

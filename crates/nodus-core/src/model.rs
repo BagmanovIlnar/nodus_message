@@ -1,0 +1,233 @@
+//! Модель данных, которую ядро отдаёт UI (план 5.9): UI ничего не знает о базе.
+
+use serde::{Deserialize, Serialize};
+
+/// Состояния outbox — ровно как в baseline §9; числа = `outbox.state`.
+/// Используются `Encrypted` (ждёт отправки; шифротекст создаётся в момент
+/// отправки и в базе не хранится), `SentToPeer`, `AckedByRecipient` и `Expired`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(i64)]
+pub enum OutboxState {
+    QueuedLocal,
+    Encrypted,
+    Ready,
+    SentToPeer,
+    AckedByRecipient,
+    Read,
+    RetryWait,
+    Expired,
+    Cancelled,
+}
+
+impl OutboxState {
+    pub fn from_i64(v: i64) -> Option<Self> {
+        Some(match v {
+            0 => Self::QueuedLocal,
+            1 => Self::Encrypted,
+            2 => Self::Ready,
+            3 => Self::SentToPeer,
+            4 => Self::AckedByRecipient,
+            5 => Self::Read,
+            6 => Self::RetryWait,
+            7 => Self::Expired,
+            8 => Self::Cancelled,
+            _ => return None,
+        })
+    }
+}
+
+/// Что рисуется в баббле: часики, одна или две галочки, ошибка.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MsgState {
+    Sending,
+    Sent,
+    Delivered,
+    Read,
+    Failed,
+}
+
+impl From<OutboxState> for MsgState {
+    fn from(s: OutboxState) -> Self {
+        match s {
+            OutboxState::QueuedLocal
+            | OutboxState::Encrypted
+            | OutboxState::Ready
+            | OutboxState::RetryWait => Self::Sending,
+            OutboxState::SentToPeer => Self::Sent,
+            OutboxState::AckedByRecipient => Self::Delivered,
+            OutboxState::Read => Self::Read,
+            OutboxState::Expired | OutboxState::Cancelled => Self::Failed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FileKind {
+    Doc,
+    Image,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Attachment {
+    pub name: String,
+    pub size: String,
+    pub kind: FileKind,
+}
+
+/// Где вложение: качается по окнам, готово или не получилось.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FileState {
+    Loading {
+        /// Байт шифротекста на диске из `total`.
+        got: u64,
+        total: u64,
+    },
+    Ready,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Message {
+    pub id: i64,
+    pub conversation_id: i64,
+    /// `""` — своё сообщение, иначе имя или идентификатор отправителя.
+    pub sender: String,
+    /// Unix ms.
+    pub at: i64,
+    pub text: String,
+    pub attachment: Option<Attachment>,
+    pub reply_to: Option<i64>,
+    pub edited: bool,
+    /// Переслано из другого чата — от кого (своё пересланное без подписи).
+    pub forwarded_from: Option<String>,
+    pub service: bool,
+    /// Состояние вложения, если оно есть.
+    pub file: Option<FileState>,
+    /// Есть только у исходящих, дошедших до outbox.
+    pub state: Option<OutboxState>,
+}
+
+impl Message {
+    /// Своё и не сервисное — рисуется справа.
+    pub fn out(&self) -> bool {
+        !self.service && self.sender.is_empty()
+    }
+
+    /// Своё без outbox (например, заметка в «Избранном») считается отправленным.
+    pub fn display_state(&self) -> MsgState {
+        self.state.map_or(MsgState::Sent, MsgState::from)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(i64)]
+pub enum ConversationKind {
+    Saved,
+    Dm,
+    Group,
+}
+
+impl ConversationKind {
+    pub fn from_i64(v: i64) -> Option<Self> {
+        Some(match v {
+            0 => Self::Saved,
+            1 => Self::Dm,
+            2 => Self::Group,
+            _ => return None,
+        })
+    }
+
+    pub fn is_group(self) -> bool {
+        self == Self::Group
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Conversation {
+    pub id: i64,
+    pub kind: ConversationKind,
+    pub title: String,
+    pub muted: bool,
+    pub pinned: bool,
+    pub pinned_message_id: Option<i64>,
+    /// Последнее прочитанное входящее.
+    pub read_up_to: i64,
+    pub draft: Option<String>,
+    pub created_at: i64,
+    /// AID собеседника, id группы MLS и адрес для повторного подключения —
+    /// только у личных чатов с защищённым каналом.
+    pub peer_aid: Option<Vec<u8>>,
+    pub group_id: Option<Vec<u8>>,
+    pub address: Option<String>,
+    /// Корневой ключ аккаунта собеседника и устройство, с которым
+    /// познакомились; `trust` — откуда они известны.
+    pub peer_root: Option<Vec<u8>>,
+    pub peer_device: Option<Vec<u8>>,
+    pub trust: Trust,
+    /// Заблокирован: рукопожатия отклоняются, сообщения не уходят.
+    pub blocked: bool,
+    /// Незнакомец, позвонивший по адресу без приглашения, ждёт в секции
+    /// «Запросы», пока его не примут (`Command::AcceptRequest`).
+    pub accepted: bool,
+}
+
+/// «Информация о контакте» личного чата.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContactInfo {
+    pub conversation_id: i64,
+    pub title: String,
+    pub online: bool,
+    pub short_id: String,
+    /// Одинаков у обоих собеседников.
+    pub safety_code: String,
+    pub device: String,
+    pub address: Option<String>,
+    pub trust: Trust,
+    pub blocked: bool,
+}
+
+/// Откуда известны ключи собеседника (baseline §3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(i64)]
+pub enum Trust {
+    /// Первый ключ, представившийся этим AID (доверие при первом знакомстве).
+    FirstKey,
+    /// Корневой ключ взят из приглашения.
+    Invite,
+    /// Код безопасности сверен с собеседником вручную.
+    Confirmed,
+}
+
+impl Trust {
+    pub fn from_i64(v: i64) -> Option<Self> {
+        Some(match v {
+            0 => Self::FirstKey,
+            1 => Self::Invite,
+            2 => Self::Confirmed,
+            _ => return None,
+        })
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FirstKey => "не проверен",
+            Self::Invite => "проверен по приглашению",
+            Self::Confirmed => "код безопасности сверен",
+        }
+    }
+}
+
+impl Conversation {
+    /// Есть защищённый канал с собеседником.
+    pub fn is_secured(&self) -> bool {
+        self.group_id.is_some()
+    }
+
+    /// Лежит в секции «Запросы», а не в списке чатов.
+    pub fn is_request(&self) -> bool {
+        !self.accepted
+    }
+}
+
+/// «Избранное» создаётся первой миграцией с этим id.
+pub const SAVED_ID: i64 = 1;

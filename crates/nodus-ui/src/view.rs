@@ -1,0 +1,2185 @@
+//! Вид: раскладка «как в Telegram Desktop» (план, раздел 5).
+
+use crate::Thumb;
+use crate::demo::{self, Chat, groups_with};
+use crate::theme::{self, Palette};
+use crate::{App, DIALOG_TARGET, EDITOR, FIND, MESSAGES, Menu, Message, Search};
+use iced::alignment::Vertical;
+use iced::keyboard::key::Named;
+use iced::widget::text::{Rich, Span};
+use iced::widget::{
+    Column, Id, Stack, button, column, container, image, lazy, mouse_area, qr_code, rich_text, row,
+    scrollable, space, span, stack, svg, text, text_editor, text_input,
+};
+use iced::{
+    Alignment, Background, Border, Color, ContentFit, Element, Length, Padding, Shadow, Vector,
+    keyboard,
+};
+use nodus_core::Trust;
+use nodus_core::{Attachment, FileKind, FileState, Message as Msg, MsgState, SAVED_ID, SearchHit};
+
+type El<'a> = Element<'a, Message>;
+
+macro_rules! icons {
+    ($($name:ident => $file:literal),+ $(,)?) => {
+        $( const $name: &[u8] = include_bytes!(concat!("../assets/icons/", $file)); )+
+    };
+}
+
+icons!(
+    ARROW_DOWN => "arrow-down.svg",
+    ARROW_LEFT => "arrow-left.svg",
+    BELL_OFF => "bell-off.svg",
+    BOOKMARK => "bookmark.svg",
+    CHECK => "check.svg",
+    CHECK_CHECK => "check-check.svg",
+    CLOCK => "clock.svg",
+    ELLIPSIS => "ellipsis-vertical.svg",
+    FILE => "file.svg",
+    IMAGE => "image.svg",
+    MENU => "menu.svg",
+    MOON => "moon.svg",
+    PAPERCLIP => "paperclip.svg",
+    PENCIL => "pencil.svg",
+    PIN => "pin.svg",
+    SEARCH => "search.svg",
+    SEND => "send.svg",
+    SETTINGS => "settings.svg",
+    SMILE => "smile.svg",
+    SUN => "sun.svg",
+    USERS => "users.svg",
+    X => "x.svg",
+);
+
+/// Размер пункта меню сообщения.
+const MENU_ITEM: f32 = 34.0;
+const MENU_WIDTH: f32 = 210.0;
+
+pub fn title(app: &App) -> String {
+    if app.who.is_empty() {
+        format!("Nodus — {}", app.chats[app.selected].title)
+    } else {
+        // Два окна на одной машине различаются по имени.
+        format!("Nodus ({}) — {}", app.who, app.chats[app.selected].title)
+    }
+}
+
+// --- Каркас ----------------------------------------------------------------
+
+pub fn view(app: &App) -> El<'_> {
+    let p = app.palette();
+    let body: El<'_> = if app.width < 720.0 {
+        if app.show_chat {
+            chat_column(app, true)
+        } else {
+            list_column(app, true, Length::Fill)
+        }
+    } else if app.width < 1100.0 {
+        row![
+            list_column(app, true, Length::Fixed(320.0)),
+            chat_column(app, false),
+        ]
+        .into()
+    } else {
+        row![
+            rail(p),
+            list_column(app, false, Length::Fixed(320.0)),
+            chat_column(app, false),
+        ]
+        .into()
+    };
+    let body: El<'_> = container(body)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| theme::surface(p.window_bg, 0.0))
+        .into();
+    // Слои поверх окна: меню, затем окна «Новый чат», настроек и контакта.
+    let overlay = match (app.menu, app.chat_menu) {
+        (Some(menu), _) => menu_overlay(app, menu),
+        (None, Some(menu)) => chat_menu_overlay(app, menu),
+        (None, None) if app.forward.is_some() => forward_overlay(app),
+        (None, None) if app.dialog.is_some() => dialog_overlay(app),
+        (None, None) if app.settings.is_some() => settings_overlay(app),
+        (None, None) if app.contact.is_some() => contact_overlay(app),
+        (None, None) => return body,
+    };
+    Stack::with_children(vec![body, overlay]).into()
+}
+
+/// Слой на всё окно: клик мимо закрывает то, что открыто; `dim` — притушить
+/// фон под окном, как у модальных окон TD (меню фон не трогают).
+fn veil<'a>(on_press: Message, dim: bool) -> El<'a> {
+    let back: El<'a> = if dim {
+        container(space::Space::new().width(Length::Fill).height(Length::Fill))
+            .style(|_: &iced::Theme| container::Style {
+                background: Some(Background::Color(Color {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.4,
+                })),
+                ..container::Style::default()
+            })
+            .into()
+    } else {
+        space::Space::new()
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    };
+    mouse_area(back)
+        .on_press(on_press.clone())
+        .on_right_press(on_press)
+        .into()
+}
+
+/// Карточка меню под курсором; любой клик мимо закрывает её, за края окна
+/// карточка не выходит.
+fn menu_card<'a>(app: &'a App, at: iced::Point, items: Vec<El<'a>>) -> El<'a> {
+    let p = app.palette();
+    let rows = items.len();
+    let card = container(
+        Column::with_children(items)
+            .width(Length::Fixed(MENU_WIDTH))
+            .spacing(2.0),
+    )
+    .padding(4.0)
+    .style(move |_| container::Style {
+        shadow: Shadow {
+            color: Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.3,
+            },
+            offset: Vector::new(0.0, 4.0),
+            blur_radius: 16.0,
+        },
+        ..theme::surface(p.window_bg, 8.0)
+    });
+    let x = (at.x).clamp(0.0, (app.width - MENU_WIDTH - 16.0).max(0.0));
+    let y = (at.y).clamp(0.0, (app.height - MENU_ITEM * rows as f32 - 16.0).max(0.0));
+    let card: El<'a> = container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(pad(y, 0.0, 0.0, x))
+        .into();
+    Stack::with_children(vec![veil(Message::CloseMenu, false), card]).into()
+}
+
+/// Меню сообщения: пункты для своего и чужого сообщения различаются.
+fn menu_overlay<'a>(app: &'a App, menu: Menu) -> El<'a> {
+    let p = app.palette();
+    let m = app.chats[app.selected]
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.id == menu.id);
+    let Some(m) = m else {
+        return veil(Message::CloseMenu, false);
+    };
+    let pinned = app.chats[app.selected].pinned_message_id == Some(m.id);
+    let mut items = vec![
+        menu_item("Ответить", p, Message::Reply(m.clone())),
+        menu_item("Копировать", p, Message::Copy(preview_text(m))),
+    ];
+    if !m.service {
+        items.push(menu_item("Переслать", p, Message::Forward(m.clone())));
+    }
+    if m.out() && m.display_state() == MsgState::Failed {
+        items.push(menu_item("Повторить отправку", p, Message::Retry(m.id)));
+    }
+    if m.out() {
+        items.push(menu_item("Изменить", p, Message::Edit(m.clone())));
+    }
+    items.push(menu_item(
+        if pinned {
+            "Открепить"
+        } else {
+            "Закрепить"
+        },
+        p,
+        Message::Pin(m.clone(), !pinned),
+    ));
+    if m.out() {
+        items.push(menu_item("Удалить", p, Message::Delete(m.id)));
+    }
+    menu_card(app, menu.at, items)
+}
+
+/// Меню чата в списке: закрепить, без звука, удалить («Избранное» не удаляется).
+fn chat_menu_overlay<'a>(app: &'a App, menu: Menu) -> El<'a> {
+    let p = app.palette();
+    let Some(chat) = app.chats.iter().find(|c| c.id == menu.id) else {
+        return veil(Message::CloseMenu, false);
+    };
+    let mut items = vec![
+        menu_item(
+            if chat.pinned {
+                "Открепить"
+            } else {
+                "Закрепить"
+            },
+            p,
+            Message::ChatPin(chat.id, !chat.pinned),
+        ),
+        menu_item(
+            if chat.muted {
+                "Включить уведомления"
+            } else {
+                "Отключить уведомления"
+            },
+            p,
+            Message::ChatMute(chat.id, !chat.muted),
+        ),
+    ];
+    if chat.core && chat.id != SAVED_ID && !chat.group {
+        items.push(menu_item(
+            if chat.blocked {
+                "Разблокировать"
+            } else {
+                "Заблокировать"
+            },
+            p,
+            Message::ChatBlock(chat.id, !chat.blocked),
+        ));
+    }
+    // Не в сети, но адрес помним — позвонить ещё раз (иначе — новое приглашение).
+    if chat.core && chat.trust.is_some() && chat.status != "в сети" && !chat.blocked {
+        items.push(menu_item(
+            "Позвонить ещё раз",
+            p,
+            Message::ChatRedial(chat.id),
+        ));
+    }
+    if chat.id != SAVED_ID {
+        items.push(menu_item("Удалить чат", p, Message::ChatDelete(chat.id)));
+    }
+    menu_card(app, menu.at, items)
+}
+
+/// Подпись и кнопка окна (диалога, настроек).
+fn sheet_label(s: &'static str, p: Palette) -> El<'static> {
+    text(s).size(12.0).color(p.window_sub_fg).into()
+}
+
+fn sheet_button(s: &'static str, p: Palette, on_press: Message) -> El<'static> {
+    sheet_button_colored(s, p, p.window_fg, on_press)
+}
+
+/// Кнопка окна; `color` — цвет подписи (активная «День»/«Ночь» — акцентом).
+fn sheet_button_colored(
+    s: &'static str,
+    p: Palette,
+    color: Color,
+    on_press: Message,
+) -> El<'static> {
+    button(text(s).size(13.0).color(color))
+        .padding([8.0, 14.0])
+        .style(theme::flat_button(p))
+        .on_press(on_press)
+        .into()
+}
+
+/// Поле ввода в окне.
+fn field_style(p: Palette) -> impl Fn(text_input::Status) -> text_input::Style {
+    move |status: text_input::Status| text_input::Style {
+        background: p.window_bg_over.into(),
+        border: Border::default()
+            .rounded(6.0)
+            .width(if matches!(status, text_input::Status::Focused { .. }) {
+                1.5
+            } else {
+                0.0
+            })
+            .color(p.accent),
+        icon: p.window_sub_fg,
+        placeholder: p.window_sub_fg,
+        value: p.window_fg,
+        selection: p.accent_bg.scale_alpha(0.4),
+    }
+}
+
+/// «Значение + Копировать»: короткое — в строку, длинное (отпечаток) — кнопкой
+/// под текстом.
+fn copy_row<'a>(p: Palette, value: String, copy: Message) -> El<'a> {
+    let long = value.len() > 40;
+    let value_text = text(value)
+        .font(if long { theme::MONO } else { theme::REGULAR })
+        .size(13.0)
+        .color(p.window_fg);
+    let button = sheet_button("Копировать", p, copy);
+    if long {
+        column![value_text, button]
+            .spacing(6.0)
+            .width(Length::Fill)
+            .into()
+    } else {
+        row![value_text.width(Length::Fill), button]
+            .spacing(6.0)
+            .align_y(Alignment::Center)
+            .into()
+    }
+}
+
+/// Начало и конец ссылки: целиком она в несколько строк и не читается —
+/// её копируют, а не набирают.
+fn invite_preview(url: &str) -> String {
+    let head = url.floor_char_boundary(24);
+    let tail = url.ceil_char_boundary(url.len().saturating_sub(6));
+    format!("{}…{}", &url[..head], &url[tail..])
+}
+
+/// Наша ссылка приглашения: начало ссылки и «Копировать»; без сети — почему её нет.
+fn invite_row<'a>(app: &'a App, p: Palette) -> El<'a> {
+    let Some(url) = app.invite.as_ref() else {
+        return text("Сеть не запущена — приглашения нет")
+            .size(13.0)
+            .color(p.window_sub_fg)
+            .into();
+    };
+    column![
+        row![
+            text(invite_preview(url))
+                .font(theme::MONO)
+                .size(13.0)
+                .color(p.window_fg)
+                .width(Length::Fill),
+            sheet_button("Копировать", p, Message::CopyInvite(url.clone())),
+        ]
+        .spacing(6.0)
+        .align_y(Alignment::Center),
+        text("Внутри — ваш адрес и ключи: собеседник проверит их по ссылке")
+            .size(12.0)
+            .color(p.window_sub_fg),
+    ]
+    .spacing(4.0)
+    .width(Length::Fill)
+    .into()
+}
+
+/// QR нашего приглашения: показать с экрана — собеседник считает камерой.
+fn qr_row<'a>(app: &'a App, p: Palette) -> El<'a> {
+    match &app.qr {
+        Some(data) => {
+            container(
+                qr_code::QRCode::new(data)
+                    .total_size(176.0)
+                    .style(|_| qr_code::Style {
+                        cell: Color::BLACK,
+                        background: Color::WHITE,
+                    }),
+            )
+            .padding(8.0)
+            .style(move |_| theme::surface(Color::WHITE, 6.0))
+            .into()
+        }
+        None => text("Для QR ссылка слишком длинная")
+            .size(12.0)
+            .color(p.window_sub_fg)
+            .into(),
+    }
+}
+
+/// Настройки поверх всего: имя, тема, свой ID, отпечаток, устройство и
+/// приглашение.
+fn settings_overlay<'a>(app: &'a App) -> El<'a> {
+    let p = app.palette();
+    let s = app.settings.as_ref().expect("настройки открыты");
+    let identity = s
+        .identity
+        .clone()
+        .unwrap_or_else(|| nodus_core::IdentityInfo {
+            name: String::new(),
+            short_id: "…".into(),
+            fingerprint: String::new(),
+            device_id: "…".into(),
+        });
+    let active = move |night: bool| {
+        if night == app.night {
+            p.accent
+        } else {
+            p.window_fg
+        }
+    };
+    let card = container(
+        column![
+            text("Настройки")
+                .font(theme::SEMIBOLD)
+                .size(16.0)
+                .color(p.window_bold_fg),
+            sheet_label("Ваше имя (видят собеседники)", p),
+            text_input("Имя", &s.name)
+                .on_input(Message::SettingsName)
+                .size(13.0)
+                .padding(pad(8.0, 10.0, 8.0, 10.0))
+                .style(move |_, status| field_style(p)(status)),
+            sheet_label("Тема", p),
+            row![
+                sheet_button_colored("День", p, active(false), Message::SetTheme(false)),
+                sheet_button_colored("Ночь", p, active(true), Message::SetTheme(true)),
+            ]
+            .spacing(6.0),
+            space::vertical().height(12.0),
+            sheet_label("Ваш ID — как вас найти", p),
+            copy_row(
+                p,
+                identity.short_id.clone(),
+                Message::SettingsCopy(identity.short_id.clone()),
+            ),
+            sheet_label("Отпечаток — для сверки с собеседником", p),
+            copy_row(
+                p,
+                identity.fingerprint.clone(),
+                Message::SettingsCopy(identity.fingerprint.clone()),
+            ),
+            sheet_label("Устройство", p),
+            text(identity.device_id)
+                .font(theme::MONO)
+                .size(13.0)
+                .color(p.window_fg),
+            space::vertical().height(12.0),
+            space::vertical().height(12.0),
+            sheet_label("Ваше приглашение — отправьте его собеседнику", p),
+            invite_row(app, p),
+            space::vertical().height(12.0),
+            sheet_button("Закрыть", p, Message::SettingsClose),
+        ]
+        .width(440.0)
+        .spacing(6.0),
+    )
+    .padding(16.0)
+    .style(move |_| theme::surface(p.window_bg, 8.0));
+    let card: El<'a> = container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center(Length::Fill)
+        .align_x(Alignment::Center)
+        .into();
+    Stack::with_children(vec![veil(Message::SettingsClose, true), card]).into()
+}
+
+/// «Новый чат» поверх всего: ссылка приглашения (или адрес) собеседника, своё
+/// имя и своё приглашение.
+fn dialog_overlay<'a>(app: &'a App) -> El<'a> {
+    let p = app.palette();
+    let d = app.dialog.as_ref().expect("окно открыто");
+    let veil = veil(Message::DialogClose, true);
+    // Ошибка адреса — под полем; пустая строка того же типа держит место.
+    let error_line: El<'a> = match &d.error {
+        Some(error) => text(error.as_str()).size(12.0).color(p.accent).into(),
+        None => space::vertical().height(0.0).into(),
+    };
+    let card = container(
+        column![
+            text("Новый чат")
+                .font(theme::SEMIBOLD)
+                .size(16.0)
+                .color(p.window_bold_fg),
+            sheet_label("Ссылка приглашения собеседника — или адрес (адрес:порт)", p),
+            text_input("nodus://invite#…  или  127.0.0.1:4881", &d.target)
+                .id(DIALOG_TARGET.clone())
+                .on_input(Message::DialogTarget)
+                .on_submit(Message::Connect)
+                .size(13.0)
+                .padding(pad(8.0, 10.0, 8.0, 10.0))
+                .style(move |_, status| field_style(p)(status)),
+            error_line,
+            row![
+                sheet_button("Подключиться", p, Message::Connect),
+                sheet_button("Закрыть", p, Message::DialogClose),
+                space::horizontal().width(Length::Fill),
+                sheet_button("Открыть файл…", p, Message::InvitePick),
+            ]
+            .spacing(6.0)
+            .align_y(Alignment::Center),
+            space::vertical().height(12.0),
+            sheet_label("Ваше имя (видят собеседники)", p),
+            text_input("Имя", &d.name)
+                .on_input(Message::DialogName)
+                .size(13.0)
+                .padding(pad(8.0, 10.0, 8.0, 10.0))
+                .style(move |_, status| field_style(p)(status)),
+            space::vertical().height(12.0),
+            row![
+                qr_row(app, p),
+                column![
+                    sheet_label("Ваше приглашение — отправьте его собеседнику", p),
+                    invite_row(app, p),
+                ]
+                .width(Length::Fill)
+                .spacing(4.0),
+            ]
+            .spacing(12.0)
+            .align_y(Alignment::Start),
+            space::vertical().height(12.0),
+            sheet_label("Ваш адрес — если собеседник подключается по адресу", p),
+            copy_row(p, app.my_address.clone(), Message::CopyAddress),
+        ]
+        .width(460.0)
+        .spacing(6.0),
+    )
+    .padding(16.0)
+    .style(move |_| theme::surface(p.window_bg, 8.0));
+    let card: El<'a> = container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center(Length::Fill)
+        .align_x(Alignment::Center)
+        .into();
+    Stack::with_children(vec![veil, card]).into()
+}
+
+/// «Переслать…»: в какой чат. Открытый чат (откуда) и «Запросы» не предлагаются.
+fn forward_overlay<'a>(app: &'a App) -> El<'a> {
+    let p = app.palette();
+    let m = app.forward.as_ref().expect("список открыт");
+    let rows: Vec<El<'a>> = app
+        .chats
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| *i != app.selected && !c.request)
+        .map(|(i, c)| {
+            button(
+                row![
+                    avatar(c.id as u32, &c.title, p, 34.0),
+                    text(c.title.as_str()).size(13.0).color(p.window_fg),
+                ]
+                .spacing(10.0)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .padding([6.0, 10.0])
+            .style(theme::flat_button(p))
+            .on_press(Message::ForwardTo(i))
+            .into()
+        })
+        .collect();
+    let card = container(
+        column![
+            text("Переслать…")
+                .font(theme::SEMIBOLD)
+                .size(16.0)
+                .color(p.window_bold_fg),
+            text(preview_text(m)).size(12.0).color(p.window_sub_fg),
+            container(scrollable(Column::with_children(rows).spacing(2.0)).height(280.0))
+                .style(move |_| theme::surface(p.window_bg_over, 6.0)),
+            row![sheet_button("Отмена", p, Message::Escape)],
+        ]
+        .width(300.0)
+        .spacing(8.0),
+    )
+    .padding(16.0)
+    .style(move |_| theme::surface(p.window_bg, 8.0));
+    let card: El<'a> = container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center(Length::Fill)
+        .align_x(Alignment::Center)
+        .into();
+    Stack::with_children(vec![veil(Message::Escape, true), card]).into()
+}
+
+/// «Информация о контакте» поверх всего: кто это, код безопасности, доверие,
+/// блокировка, удаление (baseline: «проверка ключа» — сравнением кода).
+fn contact_overlay<'a>(app: &'a App) -> El<'a> {
+    let p = app.palette();
+    let info = app.contact.as_ref().expect("контакт открыт");
+    let status = if info.blocked {
+        "заблокирован"
+    } else if info.online {
+        "в сети"
+    } else {
+        "не в сети"
+    };
+    let status_color = if info.blocked {
+        p.window_sub_fg
+    } else if info.online {
+        p.accent
+    } else {
+        p.window_sub_fg
+    };
+    let (trust, trust_color) = match info.trust {
+        Trust::FirstKey => (Trust::FirstKey.label(), p.window_sub_fg),
+        Trust::Invite => (Trust::Invite.label(), p.accent),
+        Trust::Confirmed => (Trust::Confirmed.label(), p.accent),
+    };
+    let id = info.conversation_id;
+    let confirmed: El<'a> = if info.trust == Trust::Confirmed {
+        row![
+            icon(CHECK, p.accent, 16.0),
+            text("Код безопасности сверен").size(13.0).color(p.accent)
+        ]
+        .spacing(8.0)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        sheet_button("Код безопасности сверен", p, Message::ContactConfirm(id))
+    };
+    let address: El<'a> = match &info.address {
+        Some(address) => copy_row(p, address.clone(), Message::SettingsCopy(address.clone())),
+        None => text("неизвестен").size(13.0).color(p.window_sub_fg).into(),
+    };
+    // Как у Signal: код читают вслух группами — по четыре в строке.
+    let groups: Vec<&str> = info.safety_code.split(' ').collect();
+    let card = container(
+        column![
+            text("Контакт")
+                .font(theme::SEMIBOLD)
+                .size(16.0)
+                .color(p.window_bold_fg),
+            row![
+                avatar(id as u32, &info.title, p, 48.0),
+                column![
+                    text(info.title.as_str())
+                        .font(theme::SEMIBOLD)
+                        .size(15.0)
+                        .color(p.window_bold_fg),
+                    row![
+                        dot(status_color),
+                        text(status).size(13.0).color(status_color),
+                        text("·").size(13.0).color(p.window_sub_fg),
+                        text(trust).size(13.0).color(trust_color),
+                    ]
+                    .spacing(6.0)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(2.0),
+            ]
+            .spacing(12.0)
+            .align_y(Alignment::Center),
+            space::vertical().height(12.0),
+            sheet_label("ID", p),
+            copy_row(p, info.short_id.clone(), Message::SettingsCopy(info.short_id.clone())),
+            space::vertical().height(6.0),
+            sheet_label("Код безопасности — сверьте с собеседником по другому каналу: он одинаков у вас обоих", p),
+            text(groups[..4].join("    "))
+                .font(theme::MONO)
+                .size(15.0)
+                .color(p.window_fg),
+            text(groups[4..].join("    "))
+                .font(theme::MONO)
+                .size(15.0)
+                .color(p.window_fg),
+            confirmed,
+            space::vertical().height(6.0),
+            sheet_label("Устройство", p),
+            text(info.device.as_str())
+                .font(theme::MONO)
+                .size(13.0)
+                .color(p.window_fg),
+            sheet_label("Адрес", p),
+            address,
+            space::vertical().height(12.0),
+            row![
+                sheet_button(
+                    if info.blocked {
+                        "Разблокировать"
+                    } else {
+                        "Заблокировать"
+                    },
+                    p,
+                    Message::ContactBlock(id, !info.blocked),
+                ),
+                sheet_button("Удалить чат", p, Message::ContactDelete(id)),
+                sheet_button("Закрыть", p, Message::ContactClose),
+            ]
+            .spacing(6.0),
+        ]
+        .width(460.0)
+        .spacing(6.0),
+    )
+    .padding(16.0)
+    .style(move |_| theme::surface(p.window_bg, 8.0));
+    let card: El<'a> = container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center(Length::Fill)
+        .align_x(Alignment::Center)
+        .into();
+    Stack::with_children(vec![veil(Message::ContactClose, true), card]).into()
+}
+
+/// Клавиши поля ввода: Enter — отправить, Shift+Enter — новая строка, как в TD;
+/// остальное — стандартные привязки. Своя функция заменяет их целиком: при `None`
+/// буквы перестают вставляться.
+fn composer_binding(press: text_editor::KeyPress) -> Option<text_editor::Binding<Message>> {
+    if matches!(&press.key, keyboard::Key::Named(Named::Enter)) && !press.modifiers.shift() {
+        Some(text_editor::Binding::Custom(Message::Send))
+    } else {
+        text_editor::Binding::from_key_press(press)
+    }
+}
+
+/// Ошибка подключения или отправки — полосой под шапкой, «×» убирает.
+fn banner<'a>(message: &'a str, p: Palette) -> El<'a> {
+    container(
+        row![
+            text(message.to_owned())
+                .size(13.0)
+                .color(p.window_fg)
+                .width(Length::Fill),
+            icon_button(X, p, Message::BannerClose),
+        ]
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([0.0, 10.0])
+    .style(move |_| theme::surface(p.accent_bg, 0.0))
+    .into()
+}
+
+fn menu_item(label: &'static str, p: Palette, on_press: Message) -> El<'static> {
+    button(container(text(label).size(13.0)).width(Length::Fill))
+        .width(Length::Fill)
+        .height(MENU_ITEM)
+        .padding([0.0, 10.0])
+        .style(theme::flat_button(p))
+        .on_press(on_press)
+        .into()
+}
+
+/// Узкая колонка иконок слева (в трёхколоночной раскладке).
+fn rail(p: Palette) -> El<'static> {
+    let (theme_icon, theme_color) = if p.night {
+        (SUN, p.accent)
+    } else {
+        (MOON, p.window_fg)
+    };
+    let theme_button: El<'static> = button(icon(theme_icon, theme_color, 20.0))
+        .width(40.0)
+        .height(40.0)
+        .style(theme::icon_button(p))
+        .on_press(Message::ToggleTheme)
+        .into();
+    column![
+        icon_button(MENU, p, Message::Todo),
+        icon_button(SEARCH, p, Message::Todo),
+        icon_button(USERS, p, Message::NewChat),
+        icon_button(SETTINGS, p, Message::OpenSettings),
+        space::vertical().height(Length::Fill),
+        theme_button,
+    ]
+    .width(52.0)
+    .padding([6.0, 6.0])
+    .spacing(2.0)
+    .align_x(Alignment::Center)
+    .into()
+}
+
+// --- Список чатов ----------------------------------------------------------
+
+fn list_column<'a>(app: &'a App, with_menu: bool, width: Length) -> El<'a> {
+    let p = app.palette();
+    let query = app.query.trim().to_lowercase();
+    let matches = |c: &Chat| query.is_empty() || c.title.to_lowercase().contains(&query);
+    // Незнакомцы, ждущие принятия, — отдельной секцией над остальными чатами.
+    let requests: Vec<usize> = app
+        .chats
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.request && matches(c))
+        .map(|(i, _)| i)
+        .collect();
+    let mut rows: Vec<El<'a>> = Vec::new();
+    if !requests.is_empty() {
+        rows.push(requests_header(app, &requests, p));
+        if app.requests_open {
+            rows.extend(requests.iter().map(|&i| chat_row(app, i, &app.chats[i])));
+        }
+    }
+    rows.extend(
+        app.chats
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !c.request && matches(c))
+            .map(|(i, c)| chat_row(app, i, c)),
+    );
+    let list = scrollable(
+        Column::with_children(rows)
+            .width(Length::Fill)
+            .padding([4.0, 0.0]),
+    )
+    .height(Length::Fill)
+    .style(theme::scrollable_style(p));
+
+    let mut c = column![list_header(p, with_menu), search_field(app), tabs(p)];
+    // Строка «Поиск» — это и фильтр чатов, и поиск по всем сообщениям.
+    if !app.query.trim().is_empty() {
+        c = c.push(section_label("Сообщения", p));
+        let rows: Vec<El<'a>> = app
+            .global
+            .iter()
+            .map(|hit| {
+                hit_row(
+                    p,
+                    &hit.conversation_title,
+                    &hit.message,
+                    Message::JumpTo(hit.clone()),
+                )
+            })
+            .collect();
+        c = c.push(
+            container(scrollable(Column::with_children(rows).width(Length::Fill)))
+                .max_height(280.0),
+        );
+    }
+    let list: El<'a> = list.into();
+    c.push(divider(p))
+        .push(list)
+        .width(width)
+        .height(Length::Fill)
+        .into()
+}
+
+/// Заголовок секции «Запросы»: сколько непрочитанного; клик сворачивает.
+fn requests_header<'a>(app: &'a App, requests: &[usize], p: Palette) -> El<'a> {
+    let unread: usize = requests.iter().map(|&i| app.chats[i].unread()).sum();
+    let mut head = row![
+        avatar(7, "Запросы", p, 40.0),
+        text(if app.requests_open {
+            "Запросы"
+        } else {
+            "Запросы (свёрнуто)"
+        })
+        .font(theme::SEMIBOLD)
+        .size(13.0)
+        .color(p.window_bold_fg)
+        .width(Length::Fill),
+    ]
+    .align_y(Alignment::Center)
+    .spacing(10.0);
+    if unread > 0 {
+        head = head.push(unread_badge(unread, false, p));
+    }
+    button(head)
+        .width(Length::Fill)
+        .height(48.0)
+        .padding(pad(0.0, 16.0, 0.0, 10.0))
+        .style(theme::flat_button(p))
+        .on_press(Message::RequestsToggle)
+        .into()
+}
+
+fn section_label(label: &'static str, p: Palette) -> El<'static> {
+    container(
+        text(label)
+            .font(theme::SEMIBOLD)
+            .size(13.0)
+            .color(p.window_sub_fg),
+    )
+    .width(Length::Fill)
+    .padding(pad(8.0, 16.0, 4.0, 16.0))
+    .into()
+}
+
+/// Найденное сообщение: от кого и текст; клик — перейти к нему.
+fn hit_row<'a>(p: Palette, title: &str, m: &Msg, on_press: Message) -> El<'a> {
+    button(
+        column![
+            text(title.to_owned())
+                .font(theme::SEMIBOLD)
+                .size(13.0)
+                .color(p.window_fg),
+            text(preview_text(m)).size(13.0).color(p.window_sub_fg),
+        ]
+        .width(Length::Fill)
+        .spacing(2.0),
+    )
+    .width(Length::Fill)
+    .padding([6.0, 16.0])
+    .style(theme::flat_button(p))
+    .on_press(on_press)
+    .into()
+}
+
+fn list_header(p: Palette, with_menu: bool) -> El<'static> {
+    let left: El<'static> = if with_menu {
+        icon_button(SETTINGS, p, Message::OpenSettings)
+    } else {
+        space::horizontal().width(10.0).into()
+    };
+    row![
+        left,
+        text("Чаты")
+            .font(theme::SEMIBOLD)
+            .size(15.0)
+            .color(p.window_bold_fg),
+        space::horizontal().width(Length::Fill),
+        icon_button(PENCIL, p, Message::NewChat),
+    ]
+    .height(52.0)
+    .padding([0.0, if with_menu { 6.0 } else { 16.0 }])
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn search_field(app: &App) -> El<'_> {
+    let p = app.palette();
+    let field = text_input("Поиск", &app.query)
+        .on_input(Message::Search)
+        .size(13.0)
+        .padding(pad(8.0, 34.0, 8.0, 34.0))
+        .style(move |_, _| text_input::Style {
+            background: p.window_bg_over.into(),
+            border: Border::default().rounded(18.0),
+            icon: p.window_sub_fg,
+            placeholder: p.window_sub_fg,
+            value: p.window_fg,
+            selection: p.accent_bg.scale_alpha(0.4),
+        });
+    let lens: El<'static> = container(icon(SEARCH, p.window_sub_fg, 18.0))
+        .padding(13.0)
+        .into();
+    container(stack![field, lens])
+        .width(Length::Fill)
+        .padding([6.0, 12.0])
+        .into()
+}
+
+fn tabs(p: Palette) -> El<'static> {
+    fn tab(label: &'static str, active: bool, p: Palette) -> El<'static> {
+        let underline = container(space::vertical().height(2.0))
+            .width(Length::Fill)
+            .style(move |_| {
+                if active {
+                    theme::surface(p.accent, 0.0)
+                } else {
+                    theme::transparent()
+                }
+            });
+        column![
+            text(label)
+                .font(if active {
+                    theme::SEMIBOLD
+                } else {
+                    theme::REGULAR
+                })
+                .size(13.0)
+                .color(if active { p.accent } else { p.window_sub_fg }),
+            underline,
+        ]
+        .spacing(5.0)
+        .into()
+    }
+    row![
+        tab("Все", true, p),
+        tab("Личные", false, p),
+        tab("Группы", false, p)
+    ]
+    .spacing(20.0)
+    .padding(pad(8.0, 16.0, 0.0, 16.0))
+    .into()
+}
+
+fn divider(p: Palette) -> El<'static> {
+    container(space::vertical().height(1.0))
+        .width(Length::Fill)
+        .style(move |_| theme::surface(p.window_bg_over, 0.0))
+        .into()
+}
+
+/// Строка списка: аватар, имя и время, превью, иконки mute/pin, бейдж непрочитанных.
+/// Компактная кнопка в строке списка («Принять» у запроса).
+fn row_button(s: &'static str, p: Palette, color: Color, on_press: Message) -> El<'static> {
+    button(text(s).size(12.0).color(color))
+        .padding([4.0, 8.0])
+        .style(theme::flat_button(p))
+        .on_press(on_press)
+        .into()
+}
+
+fn chat_row<'a>(app: &'a App, i: usize, chat: &'a Chat) -> El<'a> {
+    let p = app.palette();
+    let selected = app.selected == i;
+    let unread = chat.unread();
+    let last = chat.messages.last();
+    let on = |c: Color| if selected { p.on_accent } else { c };
+    let name_color = if selected || unread > 0 {
+        on(p.window_fg)
+    } else {
+        on(p.window_bold_fg)
+    };
+    let time_color = if selected {
+        p.on_accent
+    } else if unread > 0 && !chat.muted {
+        p.accent
+    } else {
+        on(p.row_date)
+    };
+    let preview_color = if chat.draft.is_some() {
+        on(p.draft_fg)
+    } else {
+        on(p.window_sub_fg)
+    };
+
+    let mut title_row = row![
+        text(chat.title.as_str())
+            .font(theme::SEMIBOLD)
+            .size(13.0)
+            .color(name_color)
+            .width(Length::Fill),
+    ]
+    .align_y(Alignment::Center)
+    .spacing(6.0);
+    if let Some(m) = last.filter(|m| m.out()) {
+        title_row = title_row.push(tick_icon(m.display_state(), on(p.sent_icon), 15.0));
+    }
+    if let Some(m) = last {
+        title_row = title_row.push(text(demo::hhmm(m.at)).size(12.0).color(time_color));
+    }
+
+    // У запроса вместо превью — действия, как в TD при наведении.
+    let mut preview_row = row![
+        text(if chat.request {
+            String::new()
+        } else {
+            chat.preview()
+        })
+        .size(13.0)
+        .color(preview_color)
+        .width(Length::Fill)
+    ]
+    .align_y(Alignment::Center)
+    .spacing(6.0);
+    if chat.muted {
+        preview_row = preview_row.push(icon(BELL_OFF, on(p.window_sub_fg), 16.0));
+    }
+    if chat.pinned {
+        preview_row = preview_row.push(icon(PIN, on(p.window_sub_fg), 16.0));
+    }
+    if unread > 0 && !chat.request {
+        preview_row = preview_row.push(unread_badge(unread, chat.muted, p));
+    }
+    if chat.request {
+        // Как в TD: действия прямо в строке, не открывая чат (счётчик — у секции).
+        preview_row = preview_row
+            .push(row_button(
+                "Принять",
+                p,
+                p.link_fg,
+                Message::RequestAccept(chat.id),
+            ))
+            .push(row_button(
+                "Заблокировать",
+                p,
+                p.draft_fg,
+                Message::ChatBlock(chat.id, true),
+            ));
+    }
+
+    let content = row![
+        avatar(chat.id as u32, &chat.title, p, 40.0),
+        column![title_row, preview_row]
+            .width(Length::Fill)
+            .spacing(3.0),
+    ]
+    .width(Length::Fill)
+    .align_y(Alignment::Center)
+    .spacing(10.0);
+
+    let row: El<'a> = button(content)
+        .width(Length::Fill)
+        .height(62.0)
+        .style(move |_, status| {
+            let background = match status {
+                button::Status::Pressed => Some(p.window_bg_ripple),
+                button::Status::Hovered if !selected => Some(p.row_over),
+                _ if selected => Some(p.row_active),
+                _ => None,
+            };
+            button::Style {
+                background: background.map(Background::Color),
+                text_color: p.window_fg,
+                border: Border::default(),
+                shadow: Shadow::default(),
+                snap: false,
+            }
+        })
+        .on_press(Message::SelectChat(i))
+        .into();
+    // Правый клик — меню чата; левый проходит кнопке под слоем.
+    mouse_area(row)
+        .on_right_press(Message::ChatMenu(chat.id))
+        .into()
+}
+
+/// Круг с инициалами; у «Избранного» — закладка, как в TD.
+fn avatar(key: u32, title: &str, p: Palette, size: f32) -> El<'static> {
+    let saved = key == nodus_core::SAVED_ID as u32;
+    let background = if saved {
+        p.accent_bg
+    } else {
+        p.avatar_color(key)
+    };
+    let inner: El<'static> = if saved {
+        icon(BOOKMARK, p.on_accent, size * 0.5)
+    } else {
+        text(initials(title))
+            .font(theme::SEMIBOLD)
+            .size((size * 0.4).max(13.0))
+            .color(p.on_accent)
+            .into()
+    };
+    container(inner)
+        .width(size)
+        .height(size)
+        .align_x(Alignment::Center)
+        .align_y(Vertical::Center)
+        .style(move |_| theme::surface(background, size / 2.0))
+        .into()
+}
+
+fn initials(title: &str) -> String {
+    title
+        .split_whitespace()
+        .take(2)
+        .filter_map(|w| w.chars().next())
+        .collect::<String>()
+        .to_uppercase()
+}
+
+fn unread_badge(n: usize, muted: bool, p: Palette) -> El<'static> {
+    let background = if muted { p.row_text } else { p.unread_bg };
+    container(
+        text(n.to_string())
+            .font(theme::BOLD)
+            .size(12.0)
+            .color(p.unread_fg),
+    )
+    .height(19.0)
+    .padding([0.0, 5.0])
+    .align_x(Alignment::Center)
+    .align_y(Vertical::Center)
+    .style(move |_| theme::surface(background, 9.5))
+    .into()
+}
+
+fn tick_icon(state: MsgState, color: Color, size: f32) -> El<'static> {
+    let glyph = match state {
+        MsgState::Sending => CLOCK,
+        MsgState::Failed => X,
+        MsgState::Sent => CHECK,
+        MsgState::Delivered | MsgState::Read => CHECK_CHECK,
+    };
+    icon(glyph, color, size)
+}
+
+// --- Чат -------------------------------------------------------------------
+
+fn chat_column<'a>(app: &'a App, narrow: bool) -> El<'a> {
+    let p = app.palette();
+    let mut c = column![].width(Length::Fill).height(Length::Fill);
+    c = c.push(chat_header(app, narrow)).push(divider(p));
+    if let Some(text) = &app.banner {
+        c = c.push(banner(text, p)).push(divider(p));
+    }
+    if app.chats[app.selected].request {
+        c = c.push(request_bar(app, p)).push(divider(p));
+    }
+    if let Some(s) = &app.find {
+        c = c.push(find_bar(app, s)).push(divider(p));
+    }
+    if let Some(bar) = pinned_bar(app) {
+        c = c.push(bar).push(divider(p));
+    }
+    c = c
+        .push(messages_area(app))
+        .push(divider(p))
+        .push(composer(app));
+    c.into()
+}
+
+fn chat_header<'a>(app: &'a App, narrow: bool) -> El<'a> {
+    let p = app.palette();
+    let chat = &app.chats[app.selected];
+    let online = chat.status == "в сети";
+    let status_color = if online { p.accent } else { p.window_sub_fg };
+    let status = chat.status.clone();
+    // Личный чат из базы: в статусе — откуда известны ключи собеседника.
+    let trust = chat
+        .trust
+        .filter(|_| chat.core && !chat.group && chat.id != SAVED_ID);
+    let trust_color = if trust == Some(Trust::FirstKey) {
+        p.window_sub_fg
+    } else {
+        p.accent
+    };
+    let status_row: Option<El<'a>> =
+        (online || !chat.status.is_empty() || trust.is_some()).then(|| -> El<'a> {
+            let mut status = row![text(status).size(13.0).color(status_color)]
+                .spacing(6.0)
+                .align_y(Alignment::Center);
+            if let Some(trust) = trust {
+                status = status.push(text("·").size(13.0).color(p.window_sub_fg));
+                status = status.push(text(trust.label()).size(13.0).color(trust_color));
+            }
+            if online {
+                status = status.push(dot(status_color));
+            }
+            status.into()
+        });
+
+    let left: El<'static> = if narrow {
+        icon_button(ARROW_LEFT, p, Message::Back)
+    } else {
+        space::horizontal().width(10.0).into()
+    };
+    let mut name = column![
+        text(chat.title.as_str())
+            .font(theme::SEMIBOLD)
+            .size(14.0)
+            .color(p.window_bold_fg)
+    ]
+    .width(Length::Fill)
+    .spacing(1.0);
+    if let Some(status_row) = status_row {
+        name = name.push(status_row);
+    }
+
+    let contact = chat.core && !chat.group && chat.id != SAVED_ID;
+    let who: El<'a> = row![avatar(chat.id as u32, &chat.title, p, 40.0), name]
+        .spacing(10.0)
+        .align_y(Alignment::Center)
+        .into();
+    let who: El<'a> = if contact {
+        button(who)
+            .style(theme::flat_button(p))
+            .on_press(Message::OpenContact)
+            .into()
+    } else {
+        container(who).padding([0.0, 4.0]).into()
+    };
+    row![
+        left,
+        who,
+        icon_button(SEARCH, p, Message::FindToggle),
+        icon_button(ELLIPSIS, p, Message::OpenContact),
+    ]
+    .height(52.0)
+    .padding(pad(0.0, 10.0, 0.0, if narrow { 6.0 } else { 10.0 }))
+    .align_y(Alignment::Center)
+    .spacing(10.0)
+    .into()
+}
+
+fn dot(color: Color) -> El<'static> {
+    container(space::horizontal().width(7.0).height(7.0))
+        .style(move |_| theme::surface(color, 3.5))
+        .into()
+}
+
+/// Полоса закреплённого сообщения под шапкой: клик — перейти, «×» — открепить.
+fn pinned_bar<'a>(app: &'a App) -> Option<El<'a>> {
+    let chat = &app.chats[app.selected];
+    let m = chat
+        .pinned_message_id
+        .and_then(|id| chat.messages.iter().rev().find(|x| x.id == id))?;
+    let p = app.palette();
+    let label: El<'a> = row![icon(PIN, p.accent, 16.0), text(preview_text(m)).size(13.0)]
+        .spacing(8.0)
+        .align_y(Alignment::Center)
+        .into();
+    let jump = Message::JumpTo(SearchHit {
+        conversation_title: chat.title.clone(),
+        message: m.clone(),
+    });
+    Some(
+        row![
+            button(label)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(pad(4.0, 6.0, 4.0, 12.0))
+                .style(theme::flat_button(p))
+                .on_press(jump),
+            icon_button(X, p, Message::Pin(m.clone(), false)),
+        ]
+        .height(36.0)
+        .padding(pad(0.0, 6.0, 0.0, 4.0))
+        .align_y(Alignment::Center)
+        .into(),
+    )
+}
+
+/// Поиск в открытом чате: строка ввода и найденное под ней.
+fn find_bar<'a>(app: &'a App, s: &'a Search) -> El<'a> {
+    let p = app.palette();
+    let field = text_input("Поиск в чате", &s.query)
+        .id(FIND.clone())
+        .on_input(Message::FindInput)
+        .size(13.0)
+        .padding(pad(8.0, 34.0, 8.0, 34.0))
+        .style(move |_, _| text_input::Style {
+            background: p.window_bg_over.into(),
+            border: Border::default().rounded(18.0),
+            icon: p.window_sub_fg,
+            placeholder: p.window_sub_fg,
+            value: p.window_fg,
+            selection: p.accent_bg.scale_alpha(0.4),
+        });
+    let lens: El<'static> = container(icon(SEARCH, p.window_sub_fg, 18.0))
+        .padding(13.0)
+        .into();
+    let mut c = column![
+        row![
+            container(stack![field, lens])
+                .width(Length::Fill)
+                .padding(pad(6.0, 4.0, 6.0, 12.0)),
+            icon_button(X, p, Message::FindClose),
+        ]
+        .align_y(Alignment::Center),
+    ]
+    .width(Length::Fill);
+    let asked = !s.query.trim().is_empty();
+    if asked && s.hits.is_empty() {
+        c = c.push(
+            container(text("Ничего не найдено").size(13.0).color(p.window_sub_fg))
+                .padding(pad(6.0, 16.0, 8.0, 16.0)),
+        );
+    } else if !s.hits.is_empty() {
+        let rows: Vec<El<'a>> = s
+            .hits
+            .iter()
+            .map(|hit| {
+                hit_row(
+                    p,
+                    &chat_name(app, hit),
+                    &hit.message,
+                    Message::JumpTo(hit.clone()),
+                )
+            })
+            .collect();
+        c = c.push(
+            container(scrollable(Column::with_children(rows).width(Length::Fill)))
+                .max_height(240.0),
+        );
+    }
+    c.into()
+}
+
+/// В личном чате и «Избранном» найденное подписываем отправителем, в группе — чатом.
+fn chat_name(app: &App, hit: &SearchHit) -> String {
+    let group = app
+        .chats
+        .iter()
+        .find(|c| c.id == hit.message.conversation_id)
+        .is_some_and(|c| c.group);
+    if group {
+        hit.conversation_title.clone()
+    } else if hit.message.out() {
+        "Вы".to_owned()
+    } else {
+        hit.message.sender.clone()
+    }
+}
+
+fn messages_area<'a>(app: &'a App) -> El<'a> {
+    let p = app.palette();
+    let list = message_list(app);
+    if app.at_bottom && app.pending.is_empty() {
+        return list;
+    }
+    let unread = app.pending.len();
+    let mut label = row![icon(ARROW_DOWN, p.link_fg, 18.0)]
+        .align_y(Alignment::Center)
+        .spacing(2.0);
+    if unread > 0 {
+        label = label.push(
+            text(unread.to_string())
+                .font(theme::BOLD)
+                .size(13.0)
+                .color(p.link_fg),
+        );
+    }
+    let down = button(label)
+        .padding([8.0, 10.0])
+        .style(move |_, status| button::Style {
+            background: Some(Background::Color(if status == button::Status::Hovered {
+                p.window_bg_over
+            } else {
+                p.window_bg
+            })),
+            text_color: p.window_fg,
+            border: Border::default().rounded(18.0),
+            shadow: Shadow {
+                color: Color {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.25,
+                },
+                offset: Vector::new(0.0, 1.0),
+                blur_radius: 4.0,
+            },
+            snap: false,
+        })
+        .on_press(Message::ScrollToEnd);
+    let floating = container(down)
+        .width(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Vertical::Bottom)
+        .padding(pad(0.0, 0.0, 16.0, 0.0));
+    stack![list, floating].into()
+}
+
+/// Список сообщений с якорем снизу: новые сообщения прилипают к низу,
+/// подгрузка старых в начало не дёргает вид (план, 5.10, риск R‑3).
+fn message_list<'a>(app: &'a App) -> El<'a> {
+    let p = app.palette();
+    let chat = &app.chats[app.selected];
+    let msgs = &chat.messages;
+    let mut list = column![]
+        .width(Length::Fill)
+        .padding(pad(8.0, 0.0, 8.0, 0.0));
+    if msgs.is_empty() {
+        list = list.push(
+            container(empty_hint(chat, p))
+                .width(Length::Fill)
+                .padding(pad(40.0, 24.0, 0.0, 24.0)),
+        );
+    }
+    for (i, m) in msgs.iter().enumerate() {
+        let prev = i.checked_sub(1).and_then(|i| msgs.get(i));
+        let next = msgs.get(i + 1);
+        if prev.is_none_or(|x| demo::day(x.at) != demo::day(m.at)) {
+            list = list.push(date_pill(p, &demo::date_label(m.at)));
+        }
+        if m.service {
+            list = list.push(pill(
+                p,
+                &m.text.replace("**", ""),
+                13.0,
+                pad(4.0, 0.0, 6.0, 0.0),
+            ));
+            continue;
+        }
+        let highlight = app.highlight == Some(m.id);
+        let row = lazy(
+            RowKey {
+                m: m.clone(),
+                night: p.night,
+                group: chat.group,
+                first: !prev.is_some_and(|x| groups_with(x, m)),
+                last: !next.is_some_and(|x| groups_with(m, x)),
+                highlight,
+                thumb: app.thumbs.get(&m.id).and_then(|t| match t {
+                    Thumb::Image(handle) => Some(ThumbKey(handle.clone())),
+                    _ => None,
+                }),
+                reply: m
+                    .reply_to
+                    .and_then(|id| msgs.iter().rev().find(|x| x.id == id))
+                    .map(|q| {
+                        (
+                            if q.out() {
+                                "Вы".to_owned()
+                            } else {
+                                q.sender.clone()
+                            },
+                            preview_text(q),
+                        )
+                    }),
+            },
+            message_row,
+        );
+        // `msg-<id>` — цель перехода из поиска.
+        list = list.push(container(row).id(Id::from(format!("msg-{}", m.id))));
+    }
+    scrollable(
+        container(list)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_y(Vertical::Bottom),
+    )
+    .id(MESSAGES.clone())
+    .height(Length::Fill)
+    .anchor_bottom()
+    .on_scroll(Message::Scrolled)
+    .style(theme::scrollable_style(p))
+    .into()
+}
+
+/// Всё, что нужно перерисовать строку; `lazy` пересобирает её только при изменении ключа.
+#[derive(Hash)]
+struct RowKey {
+    m: Msg,
+    night: bool,
+    group: bool,
+    first: bool,
+    last: bool,
+    /// Подсветка сообщения, к которому перешли из поиска.
+    highlight: bool,
+    /// (имя, цитата) отвеченного сообщения
+    reply: Option<(String, String)>,
+    /// Миниатюра картинки-вложения, когда готова.
+    thumb: Option<ThumbKey>,
+}
+
+/// Миниатюра для ключа строки: меняется — строка перерисовывается.
+#[derive(Clone)]
+struct ThumbKey(iced::widget::image::Handle);
+
+impl std::hash::Hash for ThumbKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.id().hash(state);
+    }
+}
+
+fn message_row(row: &RowKey) -> El<'static> {
+    let m = row.m.clone();
+    let p = if row.night { theme::NIGHT } else { theme::DAY };
+    let sender_key = demo::stable_hash(&m.sender);
+
+    let mut bubble_col = column![].spacing(2.0);
+    if !m.out() && row.group && row.first {
+        bubble_col = bubble_col.push(
+            text(m.sender.clone())
+                .font(theme::SEMIBOLD)
+                .size(13.0)
+                .color(p.avatar_color(sender_key)),
+        );
+    }
+    bubble_col = bubble_col.push(bubble(
+        &m,
+        p,
+        row.first,
+        row.last,
+        row.highlight,
+        row.reply.clone(),
+        row.thumb.as_ref().map(|t| t.0.clone()),
+    ));
+
+    let mut line = row![]
+        .width(Length::Fill)
+        .spacing(8.0)
+        .align_y(Vertical::Bottom)
+        .padding(pad(if row.first { 6.0 } else { 1.0 }, 16.0, 0.0, 16.0));
+    if m.out() {
+        line = line
+            .push(space::horizontal().width(Length::Fill))
+            .push(bubble_col);
+    } else if row.group {
+        let slot: El<'static> = if row.last {
+            avatar(sender_key, &m.sender, p, 33.0)
+        } else {
+            space::horizontal().width(33.0).height(33.0).into()
+        };
+        line = line.push(slot).push(bubble_col);
+    } else {
+        line = line.push(bubble_col);
+    }
+    // Правый клик (на трекпаде — Ctrl+клик или клик двумя пальцами) — меню сообщения;
+    // клик по «не отправлено» — послать ещё раз.
+    let area = mouse_area(line).on_right_press(Message::OpenMenu(m.id));
+    if m.out() && m.display_state() == MsgState::Failed {
+        area.on_press(Message::Retry(m.id)).into()
+    } else {
+        area.into()
+    }
+}
+
+/// Что писать в цитате ответа и превью: текст или «Файл»/«Фото».
+fn preview_text(m: &Msg) -> String {
+    match &m.attachment {
+        Some(Attachment {
+            kind: FileKind::Doc,
+            ..
+        }) => "Файл".to_owned(),
+        Some(_) => "Фото".to_owned(),
+        None => m.text.replace("**", ""),
+    }
+}
+
+/// Подсказка в пустом чате — как в TD для «Избранного».
+fn empty_hint(chat: &Chat, p: Palette) -> El<'static> {
+    let hint = if chat.id == nodus_core::SAVED_ID {
+        "Это чат с самим собой: заметки, ссылки и файлы, которые хочется сохранить под рукой."
+    } else {
+        "Сообщений нет."
+    };
+    text(hint).size(13.0).color(p.window_sub_fg).into()
+}
+
+fn bubble(
+    m: &Msg,
+    p: Palette,
+    first: bool,
+    last: bool,
+    highlight: bool,
+    reply: Option<(String, String)>,
+    thumb: Option<iced::widget::image::Handle>,
+) -> El<'static> {
+    // «Не отправлено» — как в TD: баббл тревожного цвета, крест вместо галочек.
+    let failed = m.out() && m.display_state() == MsgState::Failed;
+    let (background, shadow) = if failed {
+        (p.draft_fg.scale_alpha(0.12), p.msg_out_shadow)
+    } else if m.out() {
+        (p.msg_out_bg, p.msg_out_shadow)
+    } else {
+        (p.msg_in_bg, p.msg_in_shadow)
+    };
+    // У первого и последнего сообщения блока «свой» уголок меньше — как в TD.
+    let mut border = Border::default().rounded(12.0);
+    if highlight {
+        border.color = p.accent;
+        border.width = 1.0;
+    }
+    // одиночное сообщение блока остаётся полностью скруглённым
+    if first && !last {
+        if m.out() {
+            border.radius.top_right = 4.0;
+        } else {
+            border.radius.top_left = 4.0;
+        }
+    }
+    if last && !first {
+        if m.out() {
+            border.radius.bottom_right = 4.0;
+        } else {
+            border.radius.bottom_left = 4.0;
+        }
+    }
+    let date_color = if m.out() {
+        p.msg_out_date
+    } else {
+        p.msg_in_date
+    };
+
+    let mut content = column![].spacing(3.0);
+    if let Some((name, quote)) = &reply {
+        let bar = if m.out() { p.reply_out } else { p.reply_in };
+        content = content.push(
+            row![
+                container(space::horizontal().width(2.0).height(36.0))
+                    .style(move |_| theme::surface(bar, 2.0)),
+                column![
+                    text(name.clone())
+                        .font(theme::SEMIBOLD)
+                        .size(13.0)
+                        .color(bar),
+                    text(quote.clone()).size(13.0).color(p.window_sub_fg),
+                ]
+                .spacing(1.0),
+            ]
+            .spacing(10.0)
+            .align_y(Alignment::Center),
+        );
+    }
+    if let Some(from) = &m.forwarded_from {
+        content = content.push(
+            text(format!("Переслано от {from}"))
+                .font(theme::SEMIBOLD)
+                .size(13.0)
+                .color(p.link_fg),
+        );
+    }
+    if m.attachment.is_some() {
+        content = content.push(attachment(m, thumb, p));
+    }
+    content = content.push(
+        row![
+            // максимум оставляет место часам и галочкам справа снизу
+            container(formatted(&m.text, p)).max_width(340.0),
+            time_block(m, date_color, p)
+        ]
+        .spacing(6.0)
+        .align_y(Vertical::Bottom),
+    );
+    container(content)
+        .padding([8.0, 11.0])
+        .max_width(460.0)
+        .style(move |_| theme::bubble(background, shadow, border))
+        .into()
+}
+
+fn time_block(m: &Msg, color: Color, p: Palette) -> El<'static> {
+    let mut r = row![].align_y(Alignment::Center).spacing(3.0);
+    if m.edited {
+        r = r.push(text("изменено").size(11.0).color(color));
+    }
+    r = r.push(text(demo::hhmm(m.at)).size(11.0).color(color));
+    // В «Избранном» галочек нет — как в TD: некому доставлять.
+    if m.out() && m.conversation_id != nodus_core::SAVED_ID {
+        let state = m.display_state();
+        let tick_color = match state {
+            MsgState::Read => p.accent,
+            MsgState::Failed => p.draft_fg,
+            _ => p.out_icon,
+        };
+        r = r.push(tick_icon(state, tick_color, 15.0));
+    }
+    r.into()
+}
+
+/// Ширина карточки файла в баббле.
+const CARD_WIDTH: f32 = 300.0;
+
+/// Вложение в баббле: картинка — миниатюрой (клик — «Сохранить как…»), иначе
+/// карточка файла: с прогрессом, пока качается, и «Повторить», если не вышло.
+/// В чатах-заглушках файла нет — карточка только показывает имя и размер.
+fn attachment(m: &Msg, thumb: Option<iced::widget::image::Handle>, p: Palette) -> El<'static> {
+    if let (
+        Some(Attachment {
+            kind: FileKind::Image,
+            ..
+        }),
+        Some(handle),
+    ) = (&m.attachment, &thumb)
+    {
+        // Миниатюра до 640 px; на экране вдвое меньше — чётко на Retina.
+        let Some((width, height)) = (match handle {
+            iced::widget::image::Handle::Rgba { width, height, .. } => Some((*width, *height)),
+            _ => None,
+        }) else {
+            return file_card(m, p);
+        };
+        let (w, h) = (width as f32 / 2.0, height as f32 / 2.0);
+        return button(
+            image(handle.clone())
+                .content_fit(ContentFit::Contain)
+                .width(Length::Fixed(w))
+                .height(Length::Fixed(h)),
+        )
+        .padding(0.0)
+        .style(theme::flat_button(p))
+        .on_press(Message::FileSave(m.id))
+        .into();
+    }
+    file_card(m, p)
+}
+
+fn file_card(m: &Msg, p: Palette) -> El<'static> {
+    let a = m.attachment.as_ref().expect("вложение есть");
+    let glyph = match a.kind {
+        FileKind::Doc => FILE,
+        FileKind::Image => IMAGE,
+    };
+    let tint = p.accent_bg.scale_alpha(0.18);
+    // Вторая строка и действие: у заглушек и своих файлов — размер и «скачать».
+    let (second, action): (El<'static>, El<'static>) = match m.file {
+        Some(FileState::Loading { got, total }) => (
+            text(format!(
+                "Скачивается… {}%",
+                (got * 100).checked_div(total).unwrap_or(100)
+            ))
+            .size(12.0)
+            .color(p.window_sub_fg)
+            .into(),
+            icon(ARROW_DOWN, p.window_sub_fg, 18.0),
+        ),
+        Some(FileState::Failed) => (
+            text("Не получилось получить файл")
+                .size(12.0)
+                .color(p.draft_fg)
+                .into(),
+            button(text("Повторить").size(12.0).color(p.link_fg))
+                .padding([2.0, 6.0])
+                .style(theme::flat_button(p))
+                .on_press(Message::FileRetry(m.id))
+                .into(),
+        ),
+        _ => (
+            text(a.size.clone())
+                .size(12.0)
+                .color(p.window_sub_fg)
+                .into(),
+            m.file.map(|_| Message::FileSave(m.id)).map_or_else(
+                || icon(ARROW_DOWN, p.link_fg, 18.0),
+                |on_press| {
+                    button(icon(ARROW_DOWN, p.link_fg, 18.0))
+                        .style(theme::icon_button(p))
+                        .on_press(on_press)
+                        .into()
+                },
+            ),
+        ),
+    };
+    row![
+        container(icon(glyph, p.link_fg, 22.0))
+            .width(44.0)
+            .height(44.0)
+            .align_x(Alignment::Center)
+            .align_y(Vertical::Center)
+            .style(move |_| theme::surface(tint, 22.0)),
+        column![text(a.name.clone()).size(13.0).color(p.link_fg), second].spacing(1.0),
+        space::horizontal().width(Length::Fill),
+        action,
+    ]
+    // Фиксированная ширина: баббл сжимается под содержимое, и `Fill` внутри
+    // него схлопывается в ноль.
+    .width(Length::Fixed(CARD_WIDTH))
+    .spacing(10.0)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn date_pill(p: Palette, label: &str) -> El<'static> {
+    pill(p, label, 12.0, pad(10.0, 0.0, 6.0, 0.0))
+}
+
+/// Дата или сервисная строка по центру на «пилюле».
+fn pill(p: Palette, label: &str, size: f32, margins: Padding) -> El<'static> {
+    let label = container(
+        text(label.to_owned())
+            .font(theme::SEMIBOLD)
+            .size(size)
+            .color(p.window_sub_fg),
+    )
+    .padding([3.0, 12.0])
+    .style(move |_| theme::surface(p.window_bg_over, 12.0));
+    container(label)
+        .width(Length::Fill)
+        .align_x(Alignment::Center)
+        .padding(margins)
+        .into()
+}
+
+/// Текст сообщения: ссылки синим, `**жирный**` — полужирным (план, 5.8).
+/// Разметка текста, как в Telegram: `**жирный**`, `__курсив__`, `~~зачёркнуто~~`,
+/// `` `код` `` (в нём разметка не действует), ссылки и `@упоминания`. Незакрытая
+/// разметка действует до конца текста.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Mark {
+    bold: bool,
+    italic: bool,
+    strike: bool,
+    code: bool,
+    link: bool,
+    mention: bool,
+}
+
+fn markup(s: &str) -> Vec<(String, Mark)> {
+    let mut out: Vec<(String, Mark)> = Vec::new();
+    let mut buf = String::new();
+    let mut m = Mark::default();
+    fn flush(out: &mut Vec<(String, Mark)>, buf: &mut String, m: Mark) {
+        if !buf.is_empty() {
+            out.push((std::mem::take(buf), m));
+        }
+    }
+    let mut i = 0;
+    while i < s.len() {
+        let rest = &s[i..];
+        let c = rest.chars().next().expect("граница символа");
+        let mark = if m.code {
+            None
+        } else {
+            ["**", "__", "~~"].iter().find(|k| rest.starts_with(**k))
+        };
+        if let Some(k) = mark {
+            flush(&mut out, &mut buf, m);
+            match *k {
+                "**" => m.bold = !m.bold,
+                "__" => m.italic = !m.italic,
+                _ => m.strike = !m.strike,
+            }
+            i += 2;
+        } else if c == '`' {
+            flush(&mut out, &mut buf, m);
+            m.code = !m.code;
+            i += 1;
+        } else if !m.code && (rest.starts_with("http://") || rest.starts_with("https://")) {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            flush(&mut out, &mut buf, m);
+            out.push((rest[..end].to_owned(), Mark { link: true, ..m }));
+            i += end;
+        } else if !m.code && c == '@' && (i == 0 || s[..i].ends_with(char::is_whitespace)) {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            flush(&mut out, &mut buf, m);
+            out.push((rest[..end].to_owned(), Mark { mention: true, ..m }));
+            i += end;
+        } else {
+            buf.push(c);
+            i += c.len_utf8();
+        }
+    }
+    flush(&mut out, &mut buf, m);
+    out
+}
+
+fn formatted(s: &str, p: Palette) -> Rich<'static, String, Message> {
+    let mut spans: Vec<Span<'static, String>> = markup(s)
+        .into_iter()
+        .map(|(text, m)| {
+            let font = match m {
+                Mark { code: true, .. } => theme::MONO,
+                Mark { bold: true, .. } => theme::SEMIBOLD,
+                Mark { italic: true, .. } => theme::ITALIC,
+                _ => theme::REGULAR,
+            };
+            let link = m.link.then(|| text.clone());
+            let highlight = m.link || m.mention;
+            let sp = span(text)
+                .font(font)
+                .color_maybe(highlight.then_some(p.link_fg))
+                .underline(m.link)
+                .link_maybe(link)
+                .strikethrough(m.strike);
+            if m.code {
+                sp.background(Background::Color(p.window_bg.scale_alpha(0.35)))
+                    .padding(pad(1.0, 4.0, 1.0, 4.0))
+            } else {
+                sp
+            }
+        })
+        .collect();
+    if spans.is_empty() {
+        spans.push(span(String::new()));
+    }
+    rich_text(spans).size(13.0).color(p.window_fg)
+}
+
+// --- Композер --------------------------------------------------------------
+
+/// Открыт чат из «Запросов»: незнакомец, пока его не приняли. Ответ тоже принимает.
+fn request_bar<'a>(app: &'a App, p: Palette) -> El<'a> {
+    let chat = &app.chats[app.selected];
+    row![
+        text(format!("{} не из ваших контактов", chat.title))
+            .size(13.0)
+            .color(p.window_sub_fg)
+            .width(Length::Fill),
+        sheet_button("Принять", p, Message::RequestAccept(chat.id)),
+        sheet_button_colored(
+            "Заблокировать",
+            p,
+            p.draft_fg,
+            Message::ChatBlock(chat.id, true),
+        ),
+    ]
+    .spacing(8.0)
+    .align_y(Alignment::Center)
+    .padding(pad(8.0, 12.0, 8.0, 16.0))
+    .into()
+}
+
+/// Полоса над композером: на что отвечаем или что правим.
+fn quote_bar<'a>(p: Palette, title: &'static str, m: &Msg, on_close: Message) -> El<'a> {
+    let bar = if m.out() { p.reply_out } else { p.reply_in };
+    row![
+        container(space::horizontal().width(2.0).height(34.0))
+            .style(move |_| theme::surface(bar, 2.0)),
+        column![
+            text(title).size(13.0).color(p.link_fg),
+            text(preview_text(m)).size(12.0).color(p.window_sub_fg),
+        ]
+        .width(Length::Fill)
+        .spacing(1.0),
+        icon_button(X, p, on_close),
+    ]
+    .spacing(10.0)
+    .align_y(Alignment::Center)
+    .padding(pad(2.0, 8.0, 0.0, 14.0))
+    .into()
+}
+
+fn composer<'a>(app: &'a App) -> El<'a> {
+    let p = app.palette();
+    let has_text = !app.editor.is_empty();
+    let send_color = if has_text { p.link_fg } else { p.window_sub_fg };
+    let chat = &app.chats[app.selected];
+    let editing = app
+        .editing
+        .and_then(|id| chat.messages.iter().rev().find(|x| x.id == id));
+
+    let mut bar = row![]
+        .align_y(Vertical::Bottom)
+        .spacing(4.0)
+        .padding([8.0, 8.0]);
+    bar = bar
+        .push(icon_button(PAPERCLIP, p, Message::AttachPick))
+        .push(icon_button(SMILE, p, Message::Todo))
+        .push(
+            text_editor(&app.editor)
+                .id(EDITOR.clone())
+                .placeholder(if editing.is_some() {
+                    "Изменить сообщение"
+                } else {
+                    "Сообщение"
+                })
+                .font(theme::REGULAR)
+                .size(13.0)
+                .padding([9.0, 10.0])
+                .min_height(38.0)
+                .max_height(180.0)
+                .key_binding(composer_binding)
+                .on_action(Message::EditorAction)
+                .style(move |_, _| text_editor::Style {
+                    background: p.window_bg_over.into(),
+                    border: Border::default().rounded(19.0),
+                    placeholder: p.window_sub_fg,
+                    value: p.window_fg,
+                    selection: p.accent_bg.scale_alpha(0.35),
+                }),
+        )
+        .push(
+            button(icon(SEND, send_color, 22.0))
+                .width(40.0)
+                .height(40.0)
+                .style(theme::icon_button(p))
+                .on_press_maybe(has_text.then_some(Message::Send)),
+        );
+    let mut c = column![].width(Length::Fill);
+    let quoted = app
+        .reply_to
+        .and_then(|id| chat.messages.iter().rev().find(|x| x.id == id));
+    if let Some((title, m)) = quoted
+        .map(|m| ("Ответ на сообщение", m))
+        .or(editing.map(|m| ("Изменение сообщения", m)))
+    {
+        c = c.push(quote_bar(p, title, m, Message::CancelComposer));
+    }
+    container(c.push(bar))
+        .width(Length::Fill)
+        .style(move |_| theme::surface(p.window_bg, 0.0))
+        .into()
+}
+
+// --- Мелочи ---------------------------------------------------------------
+
+/// Отступы [сверху, справа, снизу, слева], как в CSS.
+fn pad(top: f32, right: f32, bottom: f32, left: f32) -> Padding {
+    Padding {
+        top,
+        right,
+        bottom,
+        left,
+    }
+}
+
+fn icon(bytes: &'static [u8], color: Color, size: f32) -> El<'static> {
+    svg(svg::Handle::from_memory(bytes))
+        .style(move |_, _| svg::Style { color: Some(color) })
+        .width(size)
+        .height(size)
+        .into()
+}
+
+fn icon_button(glyph: &'static [u8], p: Palette, on_press: Message) -> El<'static> {
+    button(icon(glyph, p.window_fg, 20.0))
+        .width(40.0)
+        .height(40.0)
+        .style(theme::icon_button(p))
+        .on_press(on_press)
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(
+        key: keyboard::Key,
+        code: keyboard::key::Code,
+        modifiers: keyboard::Modifiers,
+    ) -> text_editor::KeyPress {
+        text_editor::KeyPress {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Code(code),
+            modifiers,
+            text: None,
+            status: text_editor::Status::Focused { is_hovered: false },
+        }
+    }
+
+    /// Enter отправляет, Shift+Enter — новая строка, буквы и Ctrl+A остаются
+    /// стандартными (своя привязка заменяет их целиком — буквы могли пропасть).
+    #[test]
+    fn composer_key_binding() {
+        let (none, shift, ctrl) = (
+            keyboard::Modifiers::default(),
+            keyboard::Modifiers::SHIFT,
+            keyboard::Modifiers::COMMAND,
+        );
+        let enter = |m| {
+            press(
+                keyboard::Key::Named(Named::Enter),
+                keyboard::key::Code::Enter,
+                m,
+            )
+        };
+        // Буква приходит вместе с текстом — иначе вставлять нечего.
+        let letter = |c: &'static str, m| {
+            let mut p = press(
+                keyboard::Key::Character(c.into()),
+                keyboard::key::Code::KeyA,
+                m,
+            );
+            p.text = Some(c.into());
+            p
+        };
+        assert!(matches!(
+            composer_binding(enter(none)),
+            Some(text_editor::Binding::Custom(Message::Send))
+        ));
+        assert!(matches!(
+            composer_binding(enter(shift)),
+            Some(text_editor::Binding::Enter)
+        ));
+        assert!(matches!(
+            composer_binding(letter("ф", none)),
+            Some(text_editor::Binding::Insert('ф'))
+        ));
+        assert!(matches!(
+            composer_binding(letter("a", ctrl)),
+            Some(text_editor::Binding::SelectAll)
+        ));
+    }
+
+    /// Разметка: жирный, курсив, зачёркнутое, код (в нём разметка не действует),
+    /// ссылка и упоминание — с пустым «хвостом» между ними.
+    #[test]
+    fn markup_splits_marks() {
+        let m = |bold, italic, strike, code, link, mention| Mark {
+            bold,
+            italic,
+            strike,
+            code,
+            link,
+            mention,
+        };
+        let s = |t: &str| t.to_owned();
+        assert_eq!(
+            markup("**жирный** и __курсив__"),
+            vec![
+                (s("жирный"), m(true, false, false, false, false, false)),
+                (s(" и "), Mark::default()),
+                (s("курсив"), m(false, true, false, false, false, false)),
+            ]
+        );
+        assert_eq!(
+            markup("`**не жирный**` хвост"),
+            vec![
+                (
+                    s("**не жирный**"),
+                    m(false, false, false, true, false, false)
+                ),
+                (s(" хвост"), Mark::default()),
+            ]
+        );
+        assert_eq!(
+            markup("смотри https://x.y/z @ян и ~~старое~~"),
+            vec![
+                (s("смотри "), Mark::default()),
+                (
+                    s("https://x.y/z"),
+                    m(false, false, false, false, true, false)
+                ),
+                (s(" "), Mark::default()),
+                (s("@ян"), m(false, false, false, false, false, true)),
+                (s(" и "), Mark::default()),
+                (s("старое"), m(false, false, true, false, false, false)),
+            ]
+        );
+        assert_eq!(markup(""), Vec::new());
+        assert_eq!(
+            markup("@ян в начале"),
+            vec![
+                (s("@ян"), m(false, false, false, false, false, true)),
+                (s(" в начале"), Mark::default()),
+            ]
+        );
+    }
+}
