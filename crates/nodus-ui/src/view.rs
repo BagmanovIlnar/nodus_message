@@ -191,10 +191,14 @@ fn menu_overlay<'a>(app: &'a App, menu: Menu) -> El<'a> {
         return veil(Message::CloseMenu, false);
     };
     let pinned = app.chats[app.selected].pinned_message_id == Some(m.id);
-    let mut items = vec![
+    let mut items: Vec<El<'a>> = Vec::new();
+    if !m.service {
+        items.push(quick_reactions(m, p));
+    }
+    items.extend([
         menu_item("Ответить", p, Message::Reply(m.clone())),
         menu_item("Копировать", p, Message::Copy(preview_text(m))),
-    ];
+    ]);
     if !m.service {
         items.push(menu_item("Переслать", p, Message::Forward(m.clone())));
     }
@@ -217,6 +221,73 @@ fn menu_overlay<'a>(app: &'a App, menu: Menu) -> El<'a> {
         items.push(menu_item("Удалить", p, Message::Delete(m.id)));
     }
     menu_card(app, menu.at, items)
+}
+
+/// Быстрые реакции над меню сообщения — как в TD; наша подсвечена.
+fn quick_reactions<'a>(m: &Msg, p: Palette) -> El<'a> {
+    let mut row = row![].spacing(4.0).padding([0.0, 6.0]);
+    for emoji in QUICK_REACTIONS {
+        let mine = m.reactions.iter().any(|r| r.emoji == *emoji && r.mine);
+        row = row.push(reaction_chip(
+            emoji,
+            None,
+            mine,
+            p,
+            Message::React(m.clone(), emoji.to_owned(), !mine),
+        ));
+    }
+    container(row)
+        .width(Length::Fill)
+        .height(MENU_ITEM)
+        .center_y(Length::Shrink)
+        .into()
+}
+
+/// Эмодзи быстрой реакции из меню (как в TD).
+const QUICK_REACTIONS: [&str; 5] = ["👍", "❤", "😂", "😢", "🙏"];
+
+/// Эмодзи реакции кнопкой; `count` — сколько поставили (в меню его нет).
+fn reaction_chip(
+    emoji: &str,
+    count: Option<i64>,
+    mine: bool,
+    p: Palette,
+    on_press: Message,
+) -> El<'static> {
+    let label = match count {
+        Some(n) => format!("{emoji} {n}"),
+        None => emoji.to_owned(),
+    };
+    button(text(label).size(13.0))
+        .padding([3.0, 8.0])
+        .style(move |_, _| button::Style {
+            text_color: p.window_fg,
+            background: Some(Background::Color(if mine {
+                p.accent.scale_alpha(0.25)
+            } else {
+                p.window_bg_over
+            })),
+            border: Border::default().rounded(12.0),
+            shadow: Shadow::default(),
+            snap: false,
+        })
+        .on_press(on_press)
+        .into()
+}
+
+/// Реакции под бабблом; клик — поставить/снять свою.
+fn reactions_row(m: &Msg, p: Palette) -> El<'static> {
+    let mut row = row![].spacing(4.0);
+    for r in &m.reactions {
+        row = row.push(reaction_chip(
+            &r.emoji,
+            Some(r.count),
+            r.mine,
+            p,
+            Message::React(m.clone(), r.emoji.clone(), !r.mine),
+        ));
+    }
+    row.into()
 }
 
 /// Меню чата в списке: закрепить, без звука, удалить («Избранное» не удаляется).
@@ -2069,6 +2140,9 @@ fn message_row(row: &RowKey) -> El<'static> {
                 .size(13.0)
                 .color(p.avatar_color(sender_key)),
         );
+    }
+    if !m.reactions.is_empty() {
+        bubble_col = bubble_col.push(reactions_row(&m, p));
     }
     bubble_col = bubble_col.push(match &row.album {
         Some((_, items)) => album_bubble(&m, items, row.highlight, p),

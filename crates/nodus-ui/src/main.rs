@@ -52,6 +52,8 @@ pub enum Message {
     Edit(CoreMessage),
     Copy(String),
     Pin(CoreMessage, bool),
+    /// Быстрая реакция на сообщение (M6): эмодзи; повторный клик — снять.
+    React(CoreMessage, String, bool),
     Delete(i64),
     /// «Переслать…» в меню сообщения и выбор чата в открывшемся списке.
     Forward(CoreMessage),
@@ -346,6 +348,37 @@ enum Change {
         id: i64,
         on: bool,
     },
+    React {
+        id: i64,
+        emoji: String,
+        on: bool,
+    },
+}
+
+/// Поставить/заменить (`on`) или снять нашу реакцию у сообщения в списке.
+fn toggle_reaction(m: &mut CoreMessage, emoji: &str, on: bool) {
+    let mine = m.reactions.iter().position(|r| r.mine);
+    if let Some(i) = mine {
+        m.reactions[i].count -= 1;
+        let gone = m.reactions[i].count == 0;
+        if gone {
+            m.reactions.remove(i);
+        }
+    }
+    if on {
+        match m.reactions.iter_mut().find(|r| r.emoji == emoji) {
+            Some(r) => {
+                r.count += 1;
+                r.mine = true;
+            }
+            None => m.reactions.push(nodus_core::Reaction {
+                emoji: emoji.to_owned(),
+                count: 1,
+                mine: true,
+            }),
+        }
+    }
+    m.reactions.sort_by_key(|a| std::cmp::Reverse(a.count));
 }
 
 /// Команда ядра для изменения; `None` — чат-заглушка.
@@ -369,6 +402,12 @@ fn command(conv: i64, core: bool, c: &Change) -> Option<Command> {
         Change::Pin { id, on } => Command::SetPinned {
             conversation_id: conv,
             message_id: on.then_some(*id),
+        },
+        Change::React { id, emoji, on } => Command::React {
+            conversation_id: conv,
+            message_id: *id,
+            emoji: emoji.clone(),
+            on: *on,
         },
     })
 }
@@ -850,6 +889,9 @@ impl App {
                     edited: false,
                     forwarded_from: None,
                     read: None,
+
+                    reactions: Vec::new(),
+
                     service: false,
                     file: None,
                     state: Some(OutboxState::QueuedLocal),
@@ -896,6 +938,9 @@ impl App {
                     edited: false,
                     forwarded_from: None,
                     read: None,
+
+                    reactions: Vec::new(),
+
                     service: false,
                     file: None,
                     state: Some(OutboxState::QueuedLocal),
@@ -915,6 +960,11 @@ impl App {
                 self.remove(conv, id);
             }
             Change::Pin { id, on } => self.chats[i].pinned_message_id = on.then_some(id),
+            Change::React { id, emoji, on } => {
+                if let Some(m) = self.chats[i].messages.iter_mut().find(|m| m.id == id) {
+                    toggle_reaction(m, &emoji, on);
+                }
+            }
         }
     }
 
@@ -1311,6 +1361,15 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::Pin(m, on) => {
             app.menu = None;
             return app.apply(Change::Pin { id: m.id, on });
+        }
+        Message::React(m, emoji, _) => {
+            app.menu = None;
+            let on = !m.reactions.iter().any(|r| r.emoji == emoji && r.mine);
+            return app.apply(Change::React {
+                id: m.id,
+                emoji,
+                on,
+            });
         }
         Message::Delete(id) => {
             app.menu = None;
@@ -3625,6 +3684,9 @@ mod tests {
             edited: false,
             forwarded_from: None,
             read: None,
+
+            reactions: Vec::new(),
+
             service: false,
             file: None,
             state: None,

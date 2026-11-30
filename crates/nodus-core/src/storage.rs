@@ -17,13 +17,29 @@ pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 /// Страница базы. Новый `-wal` всегда с ней; WAL с другой страницей — не наш.
 const PAGE_SIZE: u32 = 4096;
 
-const MSG_FIELDS: &str = "m.id, m.conversation_id, m.sender, m.at, m.text, m.attachment, m.reply_to, m.edited, m.service, o.state, m.forwarded_from, f.len, f.got, (SELECT COUNT(*) FROM receipts r WHERE r.message_id = m.id AND r.read = 1), (SELECT COUNT(*) FROM members x WHERE x.conversation_id = m.conversation_id) - 1";
-const MSG_COLUMNS: &str = concat!(
-    "SELECT ",
-    "m.id, m.conversation_id, m.sender, m.at, m.text, m.attachment, m.reply_to, m.edited, m.service, o.state, m.forwarded_from, f.len, f.got,",
-    " (SELECT COUNT(*) FROM receipts r WHERE r.message_id = m.id AND r.read = 1), (SELECT COUNT(*) FROM members x WHERE x.conversation_id = m.conversation_id) - 1",
-    " FROM messages m LEFT JOIN outbox o ON o.message_id = m.id LEFT JOIN files f ON f.message_id = m.id"
-);
+/// Общая часть `SELECT` для сообщений: поля `m`, очередь, файл и счётчики.
+macro_rules! msg_head {
+    () => {
+        "m.id, m.conversation_id, m.sender, m.at, m.text, m.attachment, m.reply_to, m.edited, m.service, o.state, m.forwarded_from, f.len, f.got, (SELECT COUNT(*) FROM receipts r WHERE r.message_id = m.id AND r.read = 1), (SELECT COUNT(*) FROM members x WHERE x.conversation_id = m.conversation_id) - 1,"
+    };
+}
+/// Реакции: «эмодзи ␟ mine» через «␞» (`parse_reactions`).
+macro_rules! msg_reactions {
+    () => {
+        " (SELECT group_concat(emoji || char(31) || (aid = (SELECT aid FROM identity WHERE id = 1)), char(30)) FROM reactions x WHERE x.message_id = m.id)"
+    };
+}
+/// `SELECT` с полями сообщения и общими `JOIN` (без `WHERE`).
+macro_rules! msg_columns {
+    () => {
+        concat!(
+            "SELECT ",
+            msg_head!(),
+            msg_reactions!(),
+            " FROM messages m LEFT JOIN outbox o ON o.message_id = m.id LEFT JOIN files f ON f.message_id = m.id"
+        )
+    };
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchHit {
@@ -172,8 +188,9 @@ pub fn messages(
     limit: usize,
 ) -> Result<Vec<Message>, Error> {
     let mut stmt = conn.prepare_cached(&format!(
-        "{MSG_COLUMNS} WHERE m.conversation_id = ?1 AND (?2 IS NULL OR m.id < ?2)
-         ORDER BY m.id DESC LIMIT ?3"
+        "{} WHERE m.conversation_id = ?1 AND (?2 IS NULL OR m.id < ?2)
+         ORDER BY m.id DESC LIMIT ?3",
+        msg_columns!()
     ))?;
     let rows = stmt.query_map(params![conversation_id, before, limit as i64], row_message)?;
     let mut list: Vec<Message> = rows
@@ -202,7 +219,8 @@ pub(crate) fn mark_read_by_peer(
         ],
     )?;
     let mut stmt = conn.prepare_cached(&format!(
-        "{MSG_COLUMNS} WHERE m.conversation_id = ?1 AND m.id <= ?2 AND o.state = ?3 ORDER BY m.id"
+        "{} WHERE m.conversation_id = ?1 AND m.id <= ?2 AND o.state = ?3 ORDER BY m.id",
+        msg_columns!()
     ))?;
     let rows = stmt.query_map(
         params![conversation_id, up_to, OutboxState::Read as i64],
@@ -212,9 +230,13 @@ pub(crate) fn mark_read_by_peer(
 }
 
 pub fn message(conn: &Connection, id: i64) -> Result<Option<Message>, Error> {
-    conn.query_row(&format!("{MSG_COLUMNS} WHERE m.id = ?1"), [id], row_message)
-        .optional()
-        .map_err(Error::from)
+    conn.query_row(
+        &format!("{} WHERE m.id = ?1", msg_columns!()),
+        [id],
+        row_message,
+    )
+    .optional()
+    .map_err(Error::from)
 }
 
 /// `conversation_id` — искать в одном чате, `None` — по всем.
@@ -228,13 +250,13 @@ pub fn search(
         return Ok(Vec::new());
     };
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT c.title, {MSG_FIELDS}
-         FROM messages_fts fts JOIN messages m ON m.id = fts.rowid
+        "SELECT c.title, {} FROM messages_fts fts JOIN messages m ON m.id = fts.rowid
          JOIN conversations c ON c.id = m.conversation_id
          LEFT JOIN outbox o ON o.message_id = m.id
          LEFT JOIN files f ON f.message_id = m.id
          WHERE messages_fts MATCH ?1 AND (?3 IS NULL OR m.conversation_id = ?3)
-         ORDER BY m.id DESC LIMIT ?2"
+         ORDER BY m.id DESC LIMIT ?2",
+        concat!(msg_head!(), msg_reactions!())
     ))?;
     let rows = stmt.query_map(params![match_expr, limit as i64, conversation_id], |r| {
         Ok(SearchHit {
@@ -987,6 +1009,107 @@ pub(crate) fn delete_remote(
     }
 }
 
+/// Реакции из `MSG_COLUMNS`: «эмодзи ␟ 0|1 ␞ …» → по эмодзи, по убыванию.
+fn parse_reactions(raw: Option<String>) -> rusqlite::Result<Vec<Reaction>> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut out: Vec<Reaction> = Vec::new();
+    for one in raw.split('\u{1e}') {
+        let (emoji, mine) = one.split_once('\u{1f}').ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                15,
+                rusqlite::types::Type::Text,
+                "реакции".into(),
+            )
+        })?;
+        match out.iter_mut().find(|r| r.emoji == emoji) {
+            Some(r) => {
+                r.count += 1;
+                r.mine |= mine == "1";
+            }
+            None => out.push(Reaction {
+                emoji: emoji.to_owned(),
+                count: 1,
+                mine: mine == "1",
+            }),
+        }
+    }
+    out.sort_by_key(|a| std::cmp::Reverse(a.count));
+    Ok(out)
+}
+
+/// Сообщение для реакции: оно наше, AID автора (`None` — в личном чате, там
+/// автор один) и его номер у автора.
+type ReactionTarget = (bool, Option<Vec<u8>>, i64);
+
+pub(crate) fn reaction_target(
+    conn: &Connection,
+    message_id: i64,
+) -> Result<Option<ReactionTarget>, Error> {
+    Ok(conn
+        .query_row(
+            "SELECT sender = '', sender_aid, COALESCE(remote_id, id)
+             FROM messages WHERE id = ?1",
+            [message_id],
+            |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?)
+}
+
+/// Наша строка сообщения, на которое отреагировал `author` (`id` — его номер).
+pub(crate) fn reaction_message_id(
+    conn: &Connection,
+    conversation_id: i64,
+    author: &[u8],
+    id: i64,
+) -> Result<Option<i64>, Error> {
+    // В личном чате `sender_aid` пуст — автор один, поэтому достаточно номера.
+    Ok(conn
+        .query_row(
+            "SELECT id FROM messages WHERE conversation_id = ?1 AND
+               ((sender = '' AND id = ?2) OR
+                (sender <> '' AND remote_id = ?2 AND (sender_aid IS ?3 OR sender_aid IS NULL)))
+             LIMIT 1",
+            params![conversation_id, id, author],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Моя реакция на сообщение (какой эмодзи), если есть.
+pub(crate) fn my_reaction(conn: &Connection, message_id: i64) -> Result<Option<String>, Error> {
+    Ok(conn
+        .query_row(
+            "SELECT emoji FROM reactions WHERE message_id = ?1 AND aid = (SELECT aid FROM identity WHERE id = 1)",
+            [message_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Поставить/заменить (`Some`) или снять (`None`) реакцию `aid`; ответ — сообщение.
+pub(crate) fn set_reaction(
+    conn: &Connection,
+    message_id: i64,
+    aid: &[u8],
+    emoji: Option<&str>,
+) -> Result<Option<Message>, Error> {
+    if let Some(emoji) = emoji.filter(|e| !e.is_empty() && e.chars().count() <= 8) {
+        conn.execute(
+            "INSERT INTO reactions (message_id, aid, emoji) VALUES (?1, ?2, ?3)
+             ON CONFLICT (message_id, aid) DO UPDATE SET emoji = excluded.emoji",
+            params![message_id, aid, emoji],
+        )?;
+    } else {
+        conn.execute(
+            "DELETE FROM reactions WHERE message_id = ?1 AND aid = ?2",
+            params![message_id, aid],
+        )?;
+    }
+    message(conn, message_id)
+}
+
 /// Закрепить чат в списке или убрать звук (`pinned`, `muted`).
 pub(crate) fn set_chat_flag(
     conn: &Connection,
@@ -1170,9 +1293,13 @@ pub fn default_db_path(profile: Option<&str>) -> Result<PathBuf, Error> {
 }
 
 fn load_message(conn: &Connection, id: i64) -> Result<Option<Message>, Error> {
-    conn.query_row(&format!("{MSG_COLUMNS} WHERE m.id = ?1"), [id], row_message)
-        .optional()
-        .map_err(Error::from)
+    conn.query_row(
+        &format!("{} WHERE m.id = ?1", msg_columns!()),
+        [id],
+        row_message,
+    )
+    .optional()
+    .map_err(Error::from)
 }
 
 fn row_conversation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
@@ -1220,7 +1347,9 @@ fn message_at(r: &rusqlite::Row<'_>, off: usize) -> rusqlite::Result<Message> {
     let (edited, service) = (r.get::<_, i64>(col(7))?, r.get::<_, i64>(col(8))?);
     let state: Option<i64> = r.get(col(9))?;
     let (read_by, read_total): (i64, i64) = (r.get(col(13))?, r.get(col(14))?);
+    let reactions = parse_reactions(r.get::<_, Option<String>>(col(15))?)?;
     Ok(Message {
+        reactions,
         read: (read_total > 0).then_some((read_by, read_total)),
         id: r.get(col(0))?,
         conversation_id: r.get(col(1))?,
@@ -1377,8 +1506,9 @@ pub(crate) fn pending_files(
     from: Option<&[u8]>,
 ) -> Result<Vec<Message>, Error> {
     let mut stmt = conn.prepare_cached(&format!(
-        "{MSG_COLUMNS} WHERE m.conversation_id = ?1 AND m.sender <> '' AND f.message_id IS NOT NULL \
-         AND f.got >= 0 AND f.got < f.len + ?2 AND m.sender_aid IS ?3 ORDER BY m.id"
+        "{} WHERE m.conversation_id = ?1 AND m.sender <> '' AND f.message_id IS NOT NULL \
+         AND f.got >= 0 AND f.got < f.len + ?2 AND m.sender_aid IS ?3 ORDER BY m.id",
+        msg_columns!()
     ))?;
     let rows = stmt.query_map(params![conversation_id, TAG_LEN as i64, from], row_message)?;
     rows.map(|r| r.map_err(Error::from)).collect()

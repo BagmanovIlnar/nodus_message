@@ -71,6 +71,7 @@ fn migrations_apply_backup_and_checksum() {
             "identity",
             "initial",
             "peers",
+            "reactions",
             "requests_forward",
             "trust"
         ],
@@ -96,6 +97,7 @@ fn migrations_apply_backup_and_checksum() {
         .execute_batch(
             "DROP TABLE files; DROP TABLE devices; DROP TABLE identity;
              DROP TABLE members; DROP TABLE receipts; DROP TABLE group_commits;
+             DROP TABLE reactions;
              DROP INDEX messages_remote;
              ALTER TABLE messages DROP COLUMN sender_aid;
              ALTER TABLE messages DROP COLUMN read_ack;
@@ -107,7 +109,7 @@ fn migrations_apply_backup_and_checksum() {
              ALTER TABLE conversations DROP COLUMN accepted;
              ALTER TABLE messages DROP COLUMN forwarded_from;
              DELETE FROM refinery_schema_history
-                 WHERE name IN ('admins', 'groups', 'identity', 'trust', 'requests_forward', 'files');",
+                 WHERE name IN ('admins', 'groups', 'identity', 'trust', 'requests_forward', 'files', 'reactions');",
         )
         .unwrap();
     drop(open(&path, &key).unwrap());
@@ -123,7 +125,7 @@ fn migrations_apply_backup_and_checksum() {
     assert!(columns(&conn).contains(&"trust".to_string()));
     assert!(columns(&conn).contains(&"accepted".to_string()));
     assert!(tables(&conn).contains(&"members".to_string()));
-    assert_eq!(history(&conn).len(), 8);
+    assert_eq!(history(&conn).len(), 9);
 
     // Контрольная сумма применённой миграции не сошлась — база не открывается.
     conn.execute(
@@ -3360,4 +3362,78 @@ fn call_without_address_goes_through_relay() {
     };
     assert_eq!((call_a, sa), (call_b, CallState::Ringing), "у Алисы звонит");
     relay.stop();
+}
+
+/// Реакции (M6): едут внутри MLS автору сообщения, у обоих в баббле «👍 1»,
+/// повторный клик снимает; на своё сообщение собеседнику не шлём ничего.
+#[test]
+fn reactions_travel_inside_mls_and_toggle() {
+    let dir = fresh_dir("reactions");
+    let (a, b) = (open_in(&dir, "a.db", 1), open_in(&dir, "b.db", 2));
+    let (mut ea, mut eb) = (a.subscribe(), b.subscribe());
+    names(&a, &b);
+    let url = invite(&b).0;
+    a.call_blocking(Command::Connect { target: url }).unwrap();
+    let (ca, cb) = (secured(&mut ea), secured(&mut eb));
+    let sent = send(&a, ca.id, "привет");
+    let got = wait_until(
+        &mut eb,
+        |d| matches!(d, EventData::MessageAdded(m) if m.text == "привет"),
+    );
+    let EventData::MessageAdded(got) = got else {
+        unreachable!()
+    };
+    assert!(got.reactions.is_empty());
+    // Боб ставит 👍 Алисе — у Алисы баббл обновляется, реакция не наша.
+    b.call_blocking(Command::React {
+        conversation_id: cb.id,
+        message_id: got.id,
+        emoji: "👍".into(),
+        on: true,
+    })
+    .unwrap();
+    let EventData::MessageUpdated(m) = wait_until(
+        &mut ea,
+        |d| matches!(d, EventData::MessageUpdated(m) if m.id == sent.id && !m.reactions.is_empty()),
+    ) else {
+        unreachable!()
+    };
+    assert_eq!(
+        (
+            m.reactions[0].emoji.as_str(),
+            m.reactions[0].count,
+            m.reactions[0].mine
+        ),
+        ("👍", 1, false)
+    );
+    // Алиса ставит тот же 👍 себе — у Боба «👍 2», его подсвечена.
+    a.call_blocking(Command::React {
+        conversation_id: ca.id,
+        message_id: sent.id,
+        emoji: "👍".into(),
+        on: true,
+    })
+    .unwrap();
+    let EventData::MessageUpdated(m) = wait_until(
+        &mut eb,
+        |d| matches!(d, EventData::MessageUpdated(m) if m.reactions.first().is_some_and(|r| r.count == 2)),
+    ) else {
+        unreachable!()
+    };
+    assert!(m.reactions[0].mine, "своя реакция подсвечена");
+    // Боб снимает — у Алисы остаётся «👍 1».
+    b.call_blocking(Command::React {
+        conversation_id: cb.id,
+        message_id: got.id,
+        emoji: "".into(),
+        on: false,
+    })
+    .unwrap();
+    let EventData::MessageUpdated(m) = wait_until(
+        &mut ea,
+        |d| matches!(d, EventData::MessageUpdated(m) if m.id == sent.id && m.reactions[0].count == 1),
+    ) else {
+        unreachable!()
+    };
+    assert!(m.reactions[0].mine);
 }

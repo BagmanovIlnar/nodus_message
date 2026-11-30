@@ -232,6 +232,13 @@ pub enum Command {
     Typing {
         conversation_id: i64,
     },
+    /// Реакция на сообщение: поставить/заменить эмодзи (`on`) или снять.
+    React {
+        conversation_id: i64,
+        message_id: i64,
+        emoji: String,
+        on: bool,
+    },
     /// Позвонить 1:1 (M8): собеседник должен быть в сети.
     Call {
         conversation_id: i64,
@@ -1072,6 +1079,12 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
             emit(EventData::ConversationUpdated(conv.clone()));
             Reply::Conversation(conv)
         }
+        Command::React {
+            conversation_id,
+            message_id,
+            emoji,
+            on,
+        } => c.react(conversation_id, message_id, &emoji, on, emit)?,
         Command::Typing { conversation_id } => {
             if let Some(conv) = storage::conversation(&conn, conversation_id)? {
                 if conv.kind.is_group() {
@@ -1320,6 +1333,55 @@ impl Core {
             state,
         });
         Ok(())
+    }
+
+    /// Реакция (M6): ставится/снимается у нас и едет внутри MLS автору сообщения
+    /// (`to` — его AID, `id` — его номер); в группе — всем, как сообщения.
+    fn react(
+        &mut self,
+        conversation_id: i64,
+        message_id: i64,
+        emoji: &str,
+        on: bool,
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<Reply> {
+        let conv = storage::conversation(&self.conn, conversation_id)?
+            .ok_or_else(|| Error::NotFound(format!("чат {conversation_id}")))?;
+        conv.group_id
+            .as_deref()
+            .ok_or_else(|| Error::Invalid("Реакции — только в защищённом чате".into()))?;
+        let (own, author, id) = storage::reaction_target(&self.conn, message_id)?
+            .ok_or_else(|| Error::NotFound(format!("сообщение {message_id}")))?;
+        let to = if own {
+            self.mls.aid.clone()
+        } else {
+            author.or_else(|| conv.peer_aid.clone()).unwrap_or_default()
+        };
+        let mine = storage::my_reaction(&self.conn, message_id)?;
+        if !on && mine.is_none() {
+            return Ok(Reply::Ok);
+        }
+        let emoji = on.then(|| emoji.to_owned());
+        let group = GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default());
+        let wire = self.mls.encrypt(
+            &group,
+            &App::React {
+                to,
+                id,
+                emoji: emoji.clone(),
+            },
+        )?;
+        if conv.kind.is_group() {
+            self.forward(&conv, &wire, None, emit);
+        } else if let Some(aid) = conv.peer_aid.as_deref() {
+            self.send_to_aid(aid, Frame::Mls(wire))?;
+        }
+        if let Some(m) =
+            storage::set_reaction(&self.conn, message_id, &self.mls.aid, emoji.as_deref())?
+        {
+            emit(EventData::MessageUpdated(m));
+        }
+        Ok(Reply::Ok)
     }
 
     /// Соединение с собеседником проверено — звонок, ждавший его, начинает звонить.
@@ -2285,6 +2347,15 @@ impl Core {
             }
             App::Edit { id, text } => {
                 if let Some(m) = storage::edit_remote(&self.conn, conv.id, id, &text, sender_aid)? {
+                    emit(EventData::MessageUpdated(m));
+                }
+            }
+            App::React { to, id, emoji } => {
+                // Реакция на наше сообщение (`to` — мы) или на чужое в группе.
+                if let Some(mid) = storage::reaction_message_id(&self.conn, conv.id, &to, id)?
+                    && let Some(m) =
+                        storage::set_reaction(&self.conn, mid, &from, emoji.as_deref())?
+                {
                     emit(EventData::MessageUpdated(m));
                 }
             }

@@ -245,6 +245,9 @@ impl Builder {
             edited: false,
             forwarded_from: None,
             read: None,
+
+            reactions: Vec::new(),
+
             service: false,
             file: None,
             // У своих сообщений «прочитано», у входящих галочек не бывает.
@@ -315,6 +318,18 @@ pub fn demo(stress: usize) -> Vec<Chat> {
     b.last().state = Some(OutboxState::AckedByRecipient);
     let read_up_to = b.id_of(3);
     b.inp("Алиса", ago(1), "Спасибо, гляну вечером 👀");
+    b.last().reactions = vec![
+        nodus_core::Reaction {
+            emoji: "👍".into(),
+            count: 2,
+            mine: true,
+        },
+        nodus_core::Reaction {
+            emoji: "❤".into(),
+            count: 1,
+            mine: false,
+        },
+    ];
     chats.push(Chat {
         id: 2,
         title: "Алиса".into(),

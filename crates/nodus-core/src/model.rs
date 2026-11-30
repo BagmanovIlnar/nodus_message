@@ -129,11 +129,21 @@ pub struct Message {
     pub forwarded_from: Option<String>,
     /// В группе: сколько участников прочитали из скольких (без нас).
     pub read: Option<(i64, i64)>,
+    /// Реакции на сообщение — по эмодзи, по убыванию числа поставивших.
+    pub reactions: Vec<Reaction>,
     pub service: bool,
     /// Состояние вложения, если оно есть.
     pub file: Option<FileState>,
     /// Есть только у исходящих, дошедших до outbox.
     pub state: Option<OutboxState>,
+}
+
+/// Одна реакция на сообщение: эмодзи, сколько поставили, поставили ли мы.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Reaction {
+    pub emoji: String,
+    pub count: i64,
+    pub mine: bool,
 }
 
 impl Message {
