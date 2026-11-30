@@ -92,6 +92,12 @@ pub enum Message {
     ViewerZoom(f32),
     /// Вернуть «вписать в окно».
     ViewerFit,
+    /// Резервная копия (M9): выбрать файл, ввести пароль, сохранить.
+    BackupPick,
+    BackupPicked(Option<PathBuf>),
+    BackupPassphrase(String),
+    BackupSave,
+    BackupDone(Result<PathBuf, String>),
     /// Микрофон: начать запись; повторное нажатие — остановить и отправить.
     VoiceRecord,
     VoiceCancel,
@@ -441,6 +447,8 @@ pub struct App {
     playing: Option<Playing>,
     /// Идущий звонок 1:1 (M8).
     call: Option<CallUi>,
+    /// Резервная копия: лист с паролем (M9).
+    backup: Option<BackupSheet>,
     pub group_dialog: Option<GroupDialog>,
     /// Открытый список участников (чат группы).
     pub group_info: Option<i64>,
@@ -508,6 +516,9 @@ struct Args {
     connect: Option<String>,
     /// Адрес релея сразу после запуска (проверка без кликов).
     relay: Option<String>,
+    /// Восстановить профиль из копии (с `--passphrase`) и выйти.
+    restore: Option<PathBuf>,
+    passphrase: Option<String>,
 }
 
 fn parse_args() -> Args {
@@ -537,6 +548,8 @@ fn parse_args() -> Args {
             "--wait-chat" => args.wait_chat = true,
             "--connect" => args.connect = value(),
             "--relay" => args.relay = value(),
+            "--restore" => args.restore = value().map(PathBuf::from),
+            "--passphrase" => args.passphrase = value(),
             "--chat" => args.chat = value().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--shot" => args.shot = value().map(PathBuf::from),
             "--seed" => args.seed = true,
@@ -614,6 +627,7 @@ impl App {
             recording: None,
             playing: None,
             call: None,
+            backup: None,
             group_dialog: args.group.then(GroupDialog::default),
             group_info: None,
             members: Default::default(),
@@ -2143,6 +2157,54 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 );
             }
         }
+        Message::BackupPick => {
+            return Task::future(async {
+                let picked = rfd::AsyncFileDialog::new()
+                    .set_title("Резервная копия")
+                    .set_file_name("nodus.backup")
+                    .save_file()
+                    .await;
+                Message::BackupPicked(picked.map(|h| h.path().to_path_buf()))
+            });
+        }
+        Message::BackupPicked(path) => {
+            app.backup = path.map(|path| BackupSheet {
+                path,
+                passphrase: String::new(),
+            });
+        }
+        Message::BackupPassphrase(pw) => {
+            if let Some(b) = app.backup.as_mut() {
+                b.passphrase = pw;
+            }
+        }
+        Message::BackupSave => {
+            let Some(b) = app.backup.take() else {
+                return Task::none();
+            };
+            if b.passphrase.chars().count() < 4 {
+                app.banner = Some("Пароль копии — от 4 знаков".into());
+                return Task::none();
+            }
+            let engine = app.engine.clone();
+            return Task::future(async move {
+                let done = engine
+                    .call(Command::ExportBackup {
+                        path: b.path.clone(),
+                        passphrase: b.passphrase,
+                    })
+                    .await
+                    .map(|_| b.path.clone())
+                    .map_err(|e| e.to_string());
+                Message::BackupDone(done)
+            });
+        }
+        Message::BackupDone(result) => {
+            app.banner = Some(match result {
+                Ok(path) => format!("Резервная копия сохранена: {}", path.display()),
+                Err(e) => format!("Копия не сохранилась: {e}"),
+            });
+        }
         Message::VoiceLoaded(id, result) => match result.and_then(|b| audio::Playing::start(&b)) {
             Ok(handle) => app.playing = Some(Playing { id, handle }),
             Err(e) => app.banner = Some(format!("Голосовое не воспроизводится: {e}")),
@@ -2279,6 +2341,12 @@ pub struct Viewer {
     pub id: i64,
     pub handle: iced::widget::image::Handle,
     pub caption: String,
+}
+
+/// Идущая резервная копия: куда и под каким паролем.
+struct BackupSheet {
+    path: PathBuf,
+    passphrase: String,
 }
 
 /// Байты голосового файла или ошибка.
@@ -2582,6 +2650,19 @@ fn main() -> iced::Result {
     // Снимки, тесты и `--demo` — база в памяти; обычный запуск — зашифрованный
     // файл профиля, ключ в ключевнице. Не открылась — честно выходим, а не молча
     // теряем данные.
+    // `--restore=<копия> --passphrase=<пароль>`: база и ключ на место — и выйти.
+    if let Some(file) = &args.restore {
+        let done = nodus_core::backup::restore_file(
+            file,
+            args.passphrase.as_deref().unwrap_or_default(),
+            args.profile.as_deref(),
+        );
+        match done {
+            Ok(ref path) => eprintln!("nodus: профиль восстановлен в {}", path.display()),
+            Err(ref e) => eprintln!("nodus: восстановить не вышло: {e}"),
+        }
+        std::process::exit(if done.is_ok() { 0 } else { 1 });
+    }
     let storage = if args.shot.is_some() || args.demo {
         nodus_core::Storage::open_in_memory()
     } else {

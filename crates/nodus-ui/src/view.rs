@@ -510,6 +510,29 @@ fn settings_overlay<'a>(app: &'a App) -> El<'a> {
             sheet_label("Ваше приглашение — отправьте его собеседнику", p),
             invite_row(app, p),
             space::vertical().height(12.0),
+            sheet_label(
+                "Резервная копия — база и ключ под паролем (для другой машины)",
+                p
+            ),
+            match &app.backup {
+                None => sheet_button("Сохранить копию…", p, Message::BackupPick),
+                Some(_) => row![
+                    text_input(
+                        "Пароль копии (от 4 знаков)",
+                        app.backup.as_ref().map_or("", |b| b.passphrase.as_str()),
+                    )
+                    .on_input(Message::BackupPassphrase)
+                    .on_submit(Message::BackupSave)
+                    .size(13.0)
+                    .padding(pad(8.0, 10.0, 8.0, 10.0))
+                    .style(move |_, status| field_style(p)(status)),
+                    sheet_button("Сохранить", p, Message::BackupSave),
+                ]
+                .spacing(6.0)
+                .align_y(Alignment::Center)
+                .into(),
+            },
+            space::vertical().height(12.0),
             sheet_button("Закрыть", p, Message::SettingsClose),
         ]
         .width(440.0)
@@ -573,6 +596,29 @@ fn dialog_overlay<'a>(app: &'a App) -> El<'a> {
                 column![
                     sheet_label("Ваше приглашение — отправьте его собеседнику", p),
                     invite_row(app, p),
+                    space::vertical().height(12.0),
+                    sheet_label(
+                        "Резервная копия — база и ключ под паролем (для другой машины)",
+                        p
+                    ),
+                    match &app.backup {
+                        None => sheet_button("Сохранить копию…", p, Message::BackupPick),
+                        Some(_) => row![
+                            text_input(
+                                "Пароль копии (от 4 знаков)",
+                                app.backup.as_ref().map_or("", |b| b.passphrase.as_str()),
+                            )
+                            .on_input(Message::BackupPassphrase)
+                            .on_submit(Message::BackupSave)
+                            .size(13.0)
+                            .padding(pad(8.0, 10.0, 8.0, 10.0))
+                            .style(move |_, status| field_style(p)(status)),
+                            sheet_button("Сохранить", p, Message::BackupSave),
+                        ]
+                        .spacing(6.0)
+                        .align_y(Alignment::Center)
+                        .into(),
+                    },
                 ]
                 .width(Length::Fill)
                 .spacing(4.0),

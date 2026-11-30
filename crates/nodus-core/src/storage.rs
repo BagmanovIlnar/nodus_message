@@ -33,6 +33,8 @@ pub struct SearchHit {
 
 pub struct Storage {
     conn: Connection,
+    /// Ключ, которым открыта база (для резервной копии, M9).
+    db_key: Option<[u8; 32]>,
 }
 
 impl Storage {
@@ -92,7 +94,10 @@ impl Storage {
         conn.pragma_update(None, "busy_timeout", 5_000)?;
         Self::migrate(&mut conn, path, objects == 0)?;
         crate::mls::init_storage(&mut conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            db_key: Some(*key),
+        })
     }
 
     /// Миграции refinery (номер + контрольная сумма). Перед накатом не пустой
@@ -126,6 +131,11 @@ impl Storage {
     /// Соединение переходит потоку движка: он обёрнет его в `Rc` для провайдера
     /// MLS — так одна транзакция покрывает и состояние MLS, и строки приложения
     /// (ADR-011). Само соединение по-прежнему живёт в одном потоке.
+    pub(crate) fn into_parts(self) -> (Connection, Option<[u8; 32]>) {
+        (self.conn, self.db_key)
+    }
+
+    #[cfg(test)]
     pub(crate) fn into_conn(self) -> Connection {
         self.conn
     }

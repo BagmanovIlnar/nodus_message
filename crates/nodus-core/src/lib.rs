@@ -31,6 +31,7 @@ pub fn now_ms() -> i64 {
 /// ровно между записью в базу и записью в сокет» из теста нельзя. Приложение их
 /// не трогает.
 #[doc(hidden)]
+pub mod backup;
 pub mod voice;
 
 pub mod testing {

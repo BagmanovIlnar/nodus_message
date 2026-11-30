@@ -2610,7 +2610,12 @@ fn relay_spool_delivers_when_recipient_was_away() {
         unreachable!()
     };
     assert_eq!(got.sender, "Алиса");
-    assert_eq!(relay.stats().2, 0, "запись забрана");
+    // «Забрано» уходит после обработки — релей удаляет запись чуть позже события.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while relay.stats().2 != 0 {
+        assert!(std::time::Instant::now() < deadline, "запись не забрана");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     // Алисе — «доставлено» (забрано из спула), затем квитанция MLS тем же путём.
     wait_until(
         &mut ea,
@@ -3056,6 +3061,15 @@ fn call_goes_through_mls_signalling_and_encrypted_media() {
     let url = invite(&b).0;
     a.call_blocking(Command::Connect { target: url }).unwrap();
     let (ca, cb) = (secured(&mut ea), secured(&mut eb));
+    // Звонить можно только по проверенному соединению (Ping/Pong после рукопожатия).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !contact(&a, ca.id).online {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "соединение не проверено"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     a.call_blocking(Command::Call {
         conversation_id: ca.id,
     })
@@ -3129,5 +3143,62 @@ fn call_goes_through_mls_signalling_and_encrypted_media() {
             conversation_id: cb.id
         })
         .is_err()
+    );
+}
+
+/// Резервная копия (M9): база с сообщениями уезжает в файл под паролем; тот же
+/// файл с тем же паролем открывается как база (ключ восстановлен), с другим
+/// паролем — нет.
+#[test]
+fn backup_export_and_restore_keep_history() {
+    let dir = fresh_dir("backup");
+    let e = open_in(&dir, "a.db", 1);
+    send(&e, SAVED_ID, "заметка для копии");
+    let path = dir.join("nodus.backup");
+    e.call_blocking(Command::ExportBackup {
+        path: path.clone(),
+        passphrase: "пароль-123".into(),
+    })
+    .unwrap();
+    assert!(
+        e.call_blocking(Command::ExportBackup {
+            path: path.clone(),
+            passphrase: "123".into(),
+        })
+        .is_err(),
+        "короткий пароль не берём"
+    );
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(&bytes[..13], b"NODUS-BACKUP1");
+    let (key, db) = nodus_core::backup::restore(&bytes, "пароль-123").unwrap();
+    assert!(nodus_core::backup::restore(&bytes, "не тот").is_err());
+    let restored = dir.join("restored.db");
+    std::fs::write(&restored, db).unwrap();
+    // Чужой ключ — база не открывается; восстановленный — открывается.
+    assert!(matches!(
+        Storage::open_with_key(restored.to_str().unwrap(), &[9u8; 32]),
+        Err(Error::BadKey)
+    ));
+    let _ = std::fs::remove_file(dir.join("restored.db"));
+    std::fs::write(
+        &restored,
+        nodus_core::backup::restore(&bytes, "пароль-123").unwrap().1,
+    )
+    .unwrap();
+    let key2 = key;
+    let r = Engine::start(Storage::open_with_key(restored.to_str().unwrap(), &key2).unwrap());
+    let Reply::Messages(ms) = r
+        .call_blocking(Command::LoadMessages {
+            conversation_id: SAVED_ID,
+            before: None,
+            limit: 10,
+        })
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert!(
+        ms.iter().any(|m| m.text == "заметка для копии"),
+        "история на месте"
     );
 }

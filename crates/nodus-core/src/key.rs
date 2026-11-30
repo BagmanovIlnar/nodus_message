@@ -26,6 +26,18 @@ pub fn db_key(profile: Option<&str>) -> Result<[u8; 32], Error> {
     }
 }
 
+/// Записать ключ базы в ключевницу (восстановление из копии).
+pub fn set_db_key(profile: Option<&str>, key: &[u8; 32]) -> Result<(), Error> {
+    let user = format!(
+        "db-key{}",
+        profile.map(|p| format!("-{p}")).unwrap_or_default()
+    );
+    let entry = Entry::new(SERVICE, &user).map_err(|e| Error::Keychain(e.to_string()))?;
+    entry
+        .set_password(&encode(key))
+        .map_err(|e| Error::Keychain(e.to_string()))
+}
+
 fn encode(key: &[u8; 32]) -> String {
     key.iter().map(|b| format!("{b:02x}")).collect()
 }

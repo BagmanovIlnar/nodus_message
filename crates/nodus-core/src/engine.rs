@@ -248,6 +248,11 @@ pub enum Command {
         call: i64,
         data: Vec<u8>,
     },
+    /// Резервная копия профиля (M9) в `path` под `passphrase`.
+    ExportBackup {
+        path: PathBuf,
+        passphrase: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -537,7 +542,8 @@ fn run(
     files: PathBuf,
 ) {
     // Ключ не читается или база битая — честно останавливаемся, а не молча теряем историю.
-    let conn = Rc::new(storage.into_conn());
+    let (conn, db_key) = storage.into_parts();
+    let conn = Rc::new(conn);
     let file_prefix = file_prefix(&conn);
     gc_files(&conn, &files, &file_prefix);
     let mls = Mls::new(conn.clone()).expect("nodus: защищённый канал не запущен");
@@ -562,6 +568,7 @@ fn run(
         relay_addr: None,
         relay: None,
         relay_gen: 0,
+        db_key,
         calls: HashMap::new(),
         relay_dialing: false,
         relay_retry: None,
@@ -1034,6 +1041,25 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
             c.call_media(call, data);
             Reply::Ok
         }
+        Command::ExportBackup { path, passphrase } => {
+            if passphrase.chars().count() < 4 {
+                return Err(Error::Invalid("пароль копии — от 4 знаков".into()));
+            }
+            let db_path = conn
+                .path()
+                .map(std::path::PathBuf::from)
+                .ok_or_else(|| Error::Invalid("база в памяти — копии нет".into()))?;
+            conn.pragma_update(None, "wal_checkpoint", "TRUNCATE")
+                .map_err(|e| Error::Invalid(format!("контрольная точка: {e}")))?;
+            let db_bytes = std::fs::read(&db_path).map_err(|e| Error::Invalid(e.to_string()))?;
+            let key = c
+                .db_key
+                .ok_or_else(|| Error::Invalid("ключ базы неизвестен".into()))?;
+            let bytes =
+                crate::backup::export(&key, &db_bytes, &passphrase).map_err(Error::Invalid)?;
+            std::fs::write(&path, bytes).map_err(|e| Error::Invalid(e.to_string()))?;
+            Reply::Ok
+        }
         Command::MarkRead { conversation_id } => {
             let conv = storage::mark_read(&conn, conversation_id)?;
             if conv.kind.is_group() {
@@ -1175,6 +1201,8 @@ struct Core {
     relay_addr: Option<String>,
     relay: Option<RelayState>,
     relay_gen: u64,
+    /// Ключ базы — для резервной копии (M9).
+    db_key: Option<[u8; 32]>,
     /// Звонки 1:1 (M8): номер → состояние; медиа — по соединению чата.
     calls: HashMap<i64, Call>,
     /// Подключение в полёте — повторно не звоним.
