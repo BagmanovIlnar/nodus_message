@@ -18,6 +18,8 @@ image.workspace = true
 rqrr.workspace = true
 rfd.workspace = true
 jiff = "1.0.3"
+# Голосовые сообщения (M7): микрофон и воспроизведение; декодеры не нужны — свой контейнер.
+rodio = { version = "0.23", default-features = false, features = ["playback", "recording"] }
 
 [dev-dependencies]
 tokio.workspace = true

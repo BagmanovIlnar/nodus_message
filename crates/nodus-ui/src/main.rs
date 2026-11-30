@@ -1,6 +1,7 @@
 //! Состояние приложения и его обновление. UI держит только view-модель (план, 5.9):
 //! база, ключи и сеть — в `nodus-core`; сюда приходят ответы на команды и события.
 
+mod audio;
 mod demo;
 mod theme;
 mod view;
@@ -90,6 +91,14 @@ pub enum Message {
     ViewerZoom(f32),
     /// Вернуть «вписать в окно».
     ViewerFit,
+    /// Микрофон: начать запись; повторное нажатие — остановить и отправить.
+    VoiceRecord,
+    VoiceCancel,
+    /// Таймер записи и воспроизведения (пока они идут).
+    VoiceTick,
+    /// Играть/пауза голосового сообщения.
+    VoicePlay(i64),
+    VoiceLoaded(i64, Result<Vec<u8>, String>),
     /// Вложение не скачалось — начать заново.
     FileRetry(i64),
     /// «×» у полосы ответа или правки, а также Esc.
@@ -418,6 +427,10 @@ pub struct App {
     pub viewer: Option<Viewer>,
     /// Масштаб просмотрщика (1.0 — вписать в окно).
     pub viewer_zoom: f32,
+    /// Идущая запись голосового (M7).
+    recording: Option<Recording>,
+    /// Играющее голосовое — одно на всё окно.
+    playing: Option<Playing>,
     pub group_dialog: Option<GroupDialog>,
     /// Открытый список участников (чат группы).
     pub group_info: Option<i64>,
@@ -588,6 +601,8 @@ impl App {
             forward: None,
             viewer: None,
             viewer_zoom: 1.0,
+            recording: None,
+            playing: None,
             group_dialog: args.group.then(GroupDialog::default),
             group_info: None,
             members: Default::default(),
@@ -846,7 +861,12 @@ impl App {
                     sender: String::new(),
                     at: demo::now_ms(),
                     text,
-                    attachment: Some(Attachment { name, size, kind }),
+                    attachment: Some(Attachment {
+                        name,
+                        size,
+                        kind,
+                        duration_ms: None,
+                    }),
                     reply_to,
                     edited: false,
                     forwarded_from: None,
@@ -1987,6 +2007,59 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::ViewerFit => app.viewer_zoom = 1.0,
+        Message::VoiceRecord => {
+            if let Some(rec) = app.recording.take() {
+                return voice_send(app, rec);
+            }
+            match audio::Capture::start() {
+                Ok(capture) => {
+                    app.recording = Some(Recording {
+                        started: Instant::now(),
+                        capture,
+                    })
+                }
+                Err(e) => app.banner = Some(e),
+            }
+        }
+        Message::VoiceCancel => {
+            if let Some(rec) = app.recording.take() {
+                let _ = rec.capture.finish();
+            }
+        }
+        Message::VoiceTick => {
+            let limit = Duration::from_millis(nodus_core::voice::MAX_MS as u64);
+            if app
+                .recording
+                .as_ref()
+                .is_some_and(|r| r.started.elapsed() >= limit)
+            {
+                let rec = app.recording.take().expect("проверили");
+                return voice_send(app, rec);
+            }
+            if app.playing.as_ref().is_some_and(|p| p.handle.done()) {
+                app.playing = None;
+            }
+        }
+        Message::VoicePlay(id) => {
+            if let Some(p) = app.playing.as_ref().filter(|p| p.id == id) {
+                p.handle.toggle();
+                return Task::none();
+            }
+            app.playing = None;
+            let engine = app.engine.clone();
+            return Task::future(async move {
+                let bytes = match engine.call(Command::ReadFile { id }).await {
+                    Ok(Reply::File(b)) => Ok(b),
+                    Ok(_) => Err("файла у сообщения нет".into()),
+                    Err(e) => Err(e.to_string()),
+                };
+                Message::VoiceLoaded(id, bytes)
+            });
+        }
+        Message::VoiceLoaded(id, result) => match result.and_then(|b| audio::Playing::start(&b)) {
+            Ok(handle) => app.playing = Some(Playing { id, handle }),
+            Err(e) => app.banner = Some(format!("Голосовое не воспроизводится: {e}")),
+        },
         Message::FileOpened(_, Opened::System) => {}
         Message::FileOpened(_, Opened::Viewer(viewer)) => {
             app.viewer = Some(viewer);
@@ -2119,6 +2192,55 @@ pub struct Viewer {
     pub id: i64,
     pub handle: iced::widget::image::Handle,
     pub caption: String,
+}
+
+/// Идущая запись голосового: с какого момента и захват микрофона.
+struct Recording {
+    started: Instant,
+    capture: audio::Capture,
+}
+
+/// Играющее голосовое сообщение.
+struct Playing {
+    id: i64,
+    handle: audio::Playing,
+}
+
+/// Запись закончена: короче полсекунды — не сообщение; иначе файл `.nvoice`
+/// во временную папку и как вложение в открытый чат.
+fn voice_send(app: &mut App, rec: Recording) -> Task<Message> {
+    const MIN_SAMPLES: usize = nodus_core::voice::RATE as usize / 2;
+    match rec.capture.finish() {
+        Ok(pcm) if pcm.len() < MIN_SAMPLES => {
+            app.banner = Some("Запись короче полсекунды — не отправлена".into());
+            Task::none()
+        }
+        Ok(pcm) => match audio::encode(&pcm) {
+            Ok(bytes) => {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.subsec_nanos());
+                let path = std::env::temp_dir().join(format!(
+                    "nodus-voice-{}-{nanos}.{}",
+                    std::process::id(),
+                    nodus_core::voice::EXT
+                ));
+                if let Err(e) = std::fs::write(&path, bytes) {
+                    app.banner = Some(format!("Запись не сохранена: {e}"));
+                    return Task::none();
+                }
+                app.attach(path)
+            }
+            Err(e) => {
+                app.banner = Some(format!("Запись не закодирована: {e}"));
+                Task::none()
+            }
+        },
+        Err(e) => {
+            app.banner = Some(e);
+            Task::none()
+        }
+    }
 }
 
 /// «Открыть вложение»: картинка — в просмотрщик (полный размер в памяти),
@@ -2290,6 +2412,10 @@ fn subscription(app: &App) -> Subscription<Message> {
     ];
     if app.shot.is_some() {
         subs.push(window::frames().map(Message::Frame));
+    }
+    // Запись и воспроизведение голосовых — таймер чаще (M7).
+    if app.recording.is_some() || app.playing.is_some() {
+        subs.push(iced::time::every(Duration::from_millis(250)).map(|_| Message::VoiceTick));
     }
     Subscription::batch(subs)
 }

@@ -39,7 +39,10 @@ pub(crate) enum App {
         id: i64,
         text: String,
         name: String,
-        image: bool,
+        /// 0 — документ, 1 — картинка, 2 — голосовое (см. `model::FileKind`).
+        kind: u8,
+        /// Длительность голосового, мс (иначе 0).
+        duration_ms: u32,
         len: u64,
         key: Vec<u8>,
         nonce: Vec<u8>,

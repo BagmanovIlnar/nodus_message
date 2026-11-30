@@ -71,6 +71,8 @@ impl From<OutboxState> for MsgState {
 pub enum FileKind {
     Doc,
     Image,
+    /// Голосовое сообщение (`.nvoice`, M7).
+    Voice,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -78,6 +80,9 @@ pub struct Attachment {
     pub name: String,
     pub size: String,
     pub kind: FileKind,
+    /// Длительность голосового, мс.
+    #[serde(default)]
+    pub duration_ms: Option<u32>,
 }
 
 /// Где вложение: качается по окнам, готово или не получилось.

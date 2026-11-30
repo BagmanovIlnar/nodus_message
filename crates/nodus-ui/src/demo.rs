@@ -202,6 +202,10 @@ impl Chat {
                 kind: FileKind::Doc,
                 ..
             }) => "Файл".to_owned(),
+            Some(Attachment {
+                kind: FileKind::Voice,
+                ..
+            }) => "Голосовое сообщение".to_owned(),
             Some(_) => "Фото".to_owned(),
             None => m.text.replace("**", ""),
         };
@@ -306,6 +310,7 @@ pub fn demo(stress: usize) -> Vec<Chat> {
         name: "nodus-plan.pdf".into(),
         size: "2,4 МиБ".into(),
         kind: FileKind::Doc,
+        duration_ms: None,
     });
     b.last().state = Some(OutboxState::AckedByRecipient);
     let read_up_to = b.id_of(3);
@@ -335,6 +340,7 @@ pub fn demo(stress: usize) -> Vec<Chat> {
         name: "chats-mockup.png".into(),
         size: "1,8 МиБ".into(),
         kind: FileKind::Image,
+        duration_ms: None,
     });
     b.inp(
         "Боб",
@@ -344,6 +350,14 @@ pub fn demo(stress: usize) -> Vec<Chat> {
     .inp("Дмитрий", ago(16), "Могу помочь с relay")
     .inp("Боб", ago(11), "Договорились")
     .inp("Алиса", ago(6), "Тогда я беру темы и иконки");
+    // Голосовое (M7): без текста, с длительностью.
+    b.inp("Алиса", ago(4), "");
+    b.last().attachment = Some(Attachment {
+        name: "голос.nvoice".into(),
+        size: "0,2 МиБ".into(),
+        kind: FileKind::Voice,
+        duration_ms: Some(23_000),
+    });
     let read_up_to = b.id_of(3);
     chats.push(Chat {
         id: 3,
@@ -505,8 +519,8 @@ mod tests {
     fn demo_is_consistent() {
         let chats = demo(0);
         let team = &chats[2];
-        assert_eq!(team.unread(), 3);
-        assert_eq!(team.preview(), "Алиса: Тогда я беру темы и иконки");
+        assert_eq!(team.unread(), 4);
+        assert_eq!(team.preview(), "Алиса: Голосовое сообщение");
         assert_eq!(chats[3].preview(), "Черновик: Скинь макет к пятнице");
         assert_eq!(chats[0].preview(), "", "«Избранное» заполняет ядро");
         assert_eq!(chats[1].preview(), "Алиса: Спасибо, гляну вечером 👀");

@@ -223,6 +223,24 @@ pub fn icon_button(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Sty
     }
 }
 
+/// Круглая кнопка на цвете (играть у голосового).
+pub fn round_button(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Style + 'static {
+    move |_, status| {
+        let scale = match status {
+            button::Status::Hovered => 0.9,
+            button::Status::Pressed => 0.8,
+            _ => 1.0,
+        };
+        button::Style {
+            background: Some(Background::Color(p.accent.scale_alpha(scale))),
+            text_color: p.window_bold_fg,
+            border: Border::default().rounded(22.0),
+            shadow: Shadow::default(),
+            snap: false,
+        }
+    }
+}
+
 /// Кнопка-строка (пункт меню, найденное сообщение): фон окна, при наведении
 /// и нажатии — подсветка, скругление 6.
 pub fn flat_button(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Style + 'static {

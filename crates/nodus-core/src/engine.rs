@@ -1155,6 +1155,15 @@ struct RelayState {
     rejected: HashSet<i64>,
 }
 
+/// Вид файла с провода (`App::File.kind`).
+fn file_kind(kind: u8) -> FileKind {
+    match kind {
+        1 => FileKind::Image,
+        2 => FileKind::Voice,
+        _ => FileKind::Doc,
+    }
+}
+
 /// Собираем KeyPackage для состава: новая группа или добавление в `group`.
 struct PendingGroup {
     name: String,
@@ -1912,7 +1921,8 @@ impl Core {
                 id,
                 text,
                 name,
-                image,
+                kind,
+                duration_ms,
                 len,
                 key,
                 nonce,
@@ -1922,11 +1932,8 @@ impl Core {
                 let attachment = Attachment {
                     name,
                     size: storage::human_len(len),
-                    kind: if image {
-                        FileKind::Image
-                    } else {
-                        FileKind::Doc
-                    },
+                    kind: file_kind(kind),
+                    duration_ms: (kind == 2).then_some(duration_ms),
                 };
                 let received = storage::insert_incoming(
                     &self.conn,
@@ -3105,13 +3112,20 @@ impl Core {
         // Шифруется на месте в том же буфере: 100 МиБ — это 100 МиБ, а не дважды.
         let len = plain.len() as u64;
         let sha256 = Sha256::digest(&plain).to_vec();
+        // Длительность голосового — из открытого содержимого (потом оно шифруется).
+        let lower = name.to_lowercase();
+        let voice_ms = crate::voice::is_voice(&lower)
+            .then(|| crate::voice::decode(&plain).ok())
+            .flatten()
+            .map(|(ulaw, rate)| crate::voice::duration_ms(ulaw.len(), rate));
         let tag = ChaCha20Poly1305::new(Key::from_slice(&key))
             .encrypt_in_place_detached(Nonce::from_slice(&nonce), b"", &mut plain)
             .map_err(|e| Error::Invalid(format!("шифрование файла: {e}")))?;
         plain.extend_from_slice(&tag);
 
-        let lower = name.to_lowercase();
-        let kind = if ["png", "jpg", "jpeg", "gif", "webp", "bmp"]
+        let kind = if crate::voice::is_voice(&lower) {
+            FileKind::Voice
+        } else if ["png", "jpg", "jpeg", "gif", "webp", "bmp"]
             .iter()
             .any(|ext| lower.ends_with(&format!(".{ext}")))
         {
@@ -3119,10 +3133,15 @@ impl Core {
         } else {
             FileKind::Doc
         };
+        let duration_ms = match kind {
+            FileKind::Voice => voice_ms,
+            _ => None,
+        };
         let attachment = Attachment {
             name,
             size: storage::human_len(len),
             kind,
+            duration_ms,
         };
         let tx = self.conn.unchecked_transaction()?;
         let m = insert_outgoing(
@@ -3227,10 +3246,16 @@ impl Core {
                     .as_ref()
                     .map_or("", |a| a.name.as_str())
                     .to_owned(),
-                image: m
+                kind: m.attachment.as_ref().map_or(0, |a| match a.kind {
+                    FileKind::Doc => 0,
+                    FileKind::Image => 1,
+                    FileKind::Voice => 2,
+                }),
+                duration_ms: m
                     .attachment
                     .as_ref()
-                    .is_some_and(|a| a.kind == FileKind::Image),
+                    .and_then(|a| a.duration_ms)
+                    .unwrap_or(0),
                 len: f.len,
                 key: f.key,
                 nonce: f.nonce,

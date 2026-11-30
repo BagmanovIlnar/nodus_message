@@ -6,6 +6,7 @@ use crate::theme::{self, Palette};
 use crate::{App, DIALOG_TARGET, EDITOR, FIND, MESSAGES, Menu, Message, Search};
 use iced::alignment::Vertical;
 use iced::keyboard::key::Named;
+use iced::widget::progress_bar;
 use iced::widget::text::{Rich, Span};
 use iced::widget::{
     Column, Id, Stack, button, column, container, image, lazy, mouse_area, qr_code, rich_text, row,
@@ -16,7 +17,9 @@ use iced::{
     keyboard,
 };
 use nodus_core::Trust;
+use nodus_core::voice;
 use nodus_core::{Attachment, FileKind, FileState, Message as Msg, MsgState, SAVED_ID, SearchHit};
+use std::time::Instant;
 
 type El<'a> = Element<'a, Message>;
 
@@ -38,7 +41,10 @@ icons!(
     FILE => "file.svg",
     IMAGE => "image.svg",
     MENU => "menu.svg",
+    MICROPHONE => "microphone.svg",
     MOON => "moon.svg",
+    PAUSE => "player-pause.svg",
+    PLAY => "player-play.svg",
     PAPERCLIP => "paperclip.svg",
     PENCIL => "pencil.svg",
     PIN => "pin.svg",
@@ -1849,6 +1855,11 @@ fn message_list<'a>(app: &'a App) -> El<'a> {
                     _ => None,
                 }),
                 album: albums.get(&m.id).cloned(),
+                voice: app
+                    .playing
+                    .as_ref()
+                    .filter(|p| p.id == m.id)
+                    .map(|p| (p.handle.position_ms(), p.handle.paused())),
                 reply: m
                     .reply_to
                     .and_then(|id| msgs.iter().rev().find(|x| x.id == id))
@@ -1898,6 +1909,8 @@ struct RowKey {
     thumb: Option<ThumbKey>,
     /// Альбом: номер сообщения в нём и все картинки (`(id, миниатюра)`).
     album: Option<(usize, Vec<(i64, ThumbKey)>)>,
+    /// Играет ли это голосовое: `(позиция мс, на паузе)`.
+    voice: Option<(u32, bool)>,
 }
 
 /// Миниатюра для ключа строки: меняется — строка перерисовывается.
@@ -1938,6 +1951,7 @@ fn message_row(row: &RowKey) -> El<'static> {
             row.highlight,
             row.reply.clone(),
             row.thumb.as_ref().map(|t| t.0.clone()),
+            row.voice,
         ),
     });
 
@@ -1977,6 +1991,10 @@ fn preview_text(m: &Msg) -> String {
             kind: FileKind::Doc,
             ..
         }) => "Файл".to_owned(),
+        Some(Attachment {
+            kind: FileKind::Voice,
+            ..
+        }) => "Голосовое сообщение".to_owned(),
         Some(_) => "Фото".to_owned(),
         None => m.text.replace("**", ""),
     }
@@ -1992,6 +2010,8 @@ fn empty_hint(chat: &Chat, p: Palette) -> El<'static> {
     text(hint).size(13.0).color(p.window_sub_fg).into()
 }
 
+// Миниатюра и голосовое — состояние вложений строки; дальше не разложить.
+#[allow(clippy::too_many_arguments)]
 fn bubble(
     m: &Msg,
     p: Palette,
@@ -2000,6 +2020,7 @@ fn bubble(
     highlight: bool,
     reply: Option<(String, String)>,
     thumb: Option<iced::widget::image::Handle>,
+    voice: Option<(u32, bool)>,
 ) -> El<'static> {
     // «Не отправлено» — как в TD: баббл тревожного цвета, крест вместо галочек.
     let failed = m.out() && m.display_state() == MsgState::Failed;
@@ -2066,7 +2087,7 @@ fn bubble(
         );
     }
     if m.attachment.is_some() {
-        content = content.push(attachment(m, thumb, p));
+        content = content.push(attachment(m, thumb, voice, p));
     }
     content = content.push(
         row![
@@ -2167,7 +2188,18 @@ const CARD_WIDTH: f32 = 300.0;
 /// Вложение в баббле: картинка — миниатюрой (клик — «Сохранить как…»), иначе
 /// карточка файла: с прогрессом, пока качается, и «Повторить», если не вышло.
 /// В чатах-заглушках файла нет — карточка только показывает имя и размер.
-fn attachment(m: &Msg, thumb: Option<iced::widget::image::Handle>, p: Palette) -> El<'static> {
+fn attachment(
+    m: &Msg,
+    thumb: Option<iced::widget::image::Handle>,
+    voice: Option<(u32, bool)>,
+    p: Palette,
+) -> El<'static> {
+    if m.attachment
+        .as_ref()
+        .is_some_and(|a| a.kind == FileKind::Voice)
+    {
+        return voice_bubble(m, voice, p);
+    }
     if let (
         Some(Attachment {
             kind: FileKind::Image,
@@ -2198,11 +2230,78 @@ fn attachment(m: &Msg, thumb: Option<iced::widget::image::Handle>, p: Palette) -
     file_card(m, p)
 }
 
+/// Голосовое сообщение (M7): играть/пауза, прогресс, длительность; пока файл
+/// качается — прогресс загрузки, не получилось — «Повторить».
+fn voice_bubble(m: &Msg, voice: Option<(u32, bool)>, p: Palette) -> El<'static> {
+    let duration = m
+        .attachment
+        .as_ref()
+        .and_then(|a| a.duration_ms)
+        .unwrap_or(0);
+    let secondary: El<'static> = match m.file {
+        Some(FileState::Loading { got, total }) => text(format!(
+            "Скачивается… {}%",
+            (got * 100).checked_div(total).unwrap_or(100)
+        ))
+        .size(12.0)
+        .color(p.window_sub_fg)
+        .into(),
+        Some(FileState::Failed) => button(text("Повторить").size(12.0).color(p.link_fg))
+            .padding([2.0, 6.0])
+            .style(theme::flat_button(p))
+            .on_press(Message::FileRetry(m.id))
+            .into(),
+        _ => text("").size(12.0).into(),
+    };
+    let (playing, paused) = voice.map_or((false, false), |(_, paused)| (true, paused));
+    let glyph = if playing && !paused { PAUSE } else { PLAY };
+    let play = button(icon(glyph, p.window_bold_fg, 22.0))
+        .width(44.0)
+        .height(44.0)
+        .style(theme::round_button(p))
+        .on_press(Message::VoicePlay(m.id));
+    let (pos, label) = voice.map_or((0.0, duration), |(pos, _)| (pos as f32, pos));
+    let track: El<'static> = if playing {
+        container(
+            progress_bar(0.0..=duration.max(1) as f32, pos).style(move |_theme| {
+                progress_bar::Style {
+                    background: p.accent_bg.scale_alpha(0.35).into(),
+                    bar: p.accent.into(),
+                    border: Border::default().rounded(4.0),
+                }
+            }),
+        )
+        .width(220.0)
+        .into()
+    } else {
+        container(space::Space::new().width(Length::Fill).height(6.0))
+            .width(220.0)
+            .style(move |_| theme::surface(p.accent_bg.scale_alpha(0.35), 4.0))
+            .into()
+    };
+    let controls = column![
+        track,
+        text(if playing {
+            voice::clock(label)
+        } else {
+            format!("Голосовое сообщение · {}", voice::clock(duration))
+        })
+        .size(12.0)
+        .color(p.window_sub_fg),
+    ]
+    .spacing(6.0);
+    row![play, controls, secondary]
+        .spacing(10.0)
+        .align_y(Alignment::Center)
+        .into()
+}
+
 fn file_card(m: &Msg, p: Palette) -> El<'static> {
     let a = m.attachment.as_ref().expect("вложение есть");
     let glyph = match a.kind {
         FileKind::Doc => FILE,
         FileKind::Image => IMAGE,
+        FileKind::Voice => MICROPHONE,
     };
     let tint = p.accent_bg.scale_alpha(0.18);
     // Вторая строка и действие: у заглушек и своих файлов — размер и «скачать».
@@ -2432,6 +2531,9 @@ fn quote_bar<'a>(p: Palette, title: &'static str, m: &Msg, on_close: Message) ->
 
 fn composer<'a>(app: &'a App) -> El<'a> {
     let p = app.palette();
+    if let Some(rec) = &app.recording {
+        return recording_bar(rec.started, p);
+    }
     let has_text = !app.editor.is_empty();
     let send_color = if has_text { p.link_fg } else { p.window_sub_fg };
     let chat = &app.chats[app.selected];
@@ -2469,13 +2571,17 @@ fn composer<'a>(app: &'a App) -> El<'a> {
                     selection: p.accent_bg.scale_alpha(0.35),
                 }),
         )
-        .push(
+        // Пустая строка — микрофон вместо отправки, как в TD (M7).
+        .push(if has_text {
             button(icon(SEND, send_color, 22.0))
                 .width(40.0)
                 .height(40.0)
                 .style(theme::icon_button(p))
-                .on_press_maybe(has_text.then_some(Message::Send)),
-        );
+                .on_press(Message::Send)
+                .into()
+        } else {
+            icon_button(MICROPHONE, p, Message::VoiceRecord)
+        });
     let mut c = column![].width(Length::Fill);
     let quoted = app
         .reply_to
@@ -2487,6 +2593,37 @@ fn composer<'a>(app: &'a App) -> El<'a> {
         c = c.push(quote_bar(p, title, m, Message::CancelComposer));
     }
     container(c.push(bar))
+        .width(Length::Fill)
+        .style(move |_| theme::surface(p.window_bg, 0.0))
+        .into()
+}
+
+/// Идёт запись: красная точка, таймер, «Отменить», отправить.
+fn recording_bar(started: Instant, p: Palette) -> El<'static> {
+    let elapsed = voice::clock(started.elapsed().as_millis() as u32);
+    let bar = row![
+        container(space::Space::new().width(12.0).height(12.0))
+            .style(move |_| theme::surface(p.draft_fg, 6.0)),
+        text(elapsed)
+            .font(theme::SEMIBOLD)
+            .size(14.0)
+            .color(p.window_fg),
+        text("запись голосового").size(13.0).color(p.window_sub_fg),
+        space::horizontal(),
+        button(text("Отменить").size(13.0).color(p.window_sub_fg))
+            .padding([8.0, 10.0])
+            .style(theme::flat_button(p))
+            .on_press(Message::VoiceCancel),
+        button(icon(SEND, p.link_fg, 22.0))
+            .width(40.0)
+            .height(40.0)
+            .style(theme::icon_button(p))
+            .on_press(Message::VoiceRecord),
+    ]
+    .align_y(Alignment::Center)
+    .spacing(8.0)
+    .padding(pad(8.0, 8.0, 8.0, 16.0));
+    container(bar)
         .width(Length::Fill)
         .style(move |_| theme::surface(p.window_bg, 0.0))
         .into()

@@ -2963,3 +2963,83 @@ fn network_port_setting_listens_and_stops() {
         "снова слушаем"
     );
 }
+
+/// Голосовое (M7): файл `.nvoice` уходит как вложение с длительностью из
+/// контейнера (до шифрования на диске), а по проводу получатель видит тот же вид
+/// и длительность.
+#[test]
+fn voice_file_carries_kind_and_duration() {
+    let dir = fresh_dir("voice");
+    let files = dir.join("files");
+    std::fs::create_dir_all(&files).unwrap();
+    let (a, b) = (
+        open_files(&dir, "a.db", 1, &files),
+        open_files(&dir, "b.db", 2, &files),
+    );
+    let (mut ea, mut eb) = (a.subscribe(), b.subscribe());
+    names(&a, &b);
+    let url = invite(&b).0;
+    a.call_blocking(Command::Connect { target: url }).unwrap();
+    let (ca, cb) = (secured(&mut ea), secured(&mut eb));
+    // Три секунды синуса 440 Гц.
+    let pcm: Vec<i16> = (0..nodus_core::voice::RATE as usize * 3)
+        .map(|i| ((i as f32 * 440.0 / nodus_core::voice::RATE as f32).sin() * 8000.0) as i16)
+        .collect();
+    let ulaw: Vec<u8> = pcm
+        .iter()
+        .map(|&s| nodus_core::voice::linear_to_ulaw(s))
+        .collect();
+    let path = dir.join("голос.nvoice");
+    std::fs::write(
+        &path,
+        nodus_core::voice::encode(&ulaw, nodus_core::voice::RATE).unwrap(),
+    )
+    .unwrap();
+    let Reply::Sent(m) = a
+        .call_blocking(Command::SendFile {
+            conversation_id: ca.id,
+            path,
+            text: String::new(),
+        })
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(m.attachment.as_ref().map(|x| x.kind), Some(FileKind::Voice));
+    assert_eq!(
+        m.attachment.as_ref().and_then(|x| x.duration_ms),
+        Some(3000)
+    );
+    let got = match wait_until(
+        &mut eb,
+        |d| matches!(d, EventData::MessageAdded(m) if m.attachment.is_some()),
+    ) {
+        EventData::MessageAdded(m) => m,
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        got.attachment.as_ref().map(|x| x.kind),
+        Some(FileKind::Voice)
+    );
+    assert_eq!(
+        got.attachment.as_ref().and_then(|x| x.duration_ms),
+        Some(3000)
+    );
+    // Файл доезжает и разбирается тем же кодеком.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let Reply::File(bytes) = b
+            .call_blocking(Command::ReadFile { id: got.id })
+            .unwrap_or(Reply::File(Vec::new()))
+        else {
+            unreachable!()
+        };
+        if let Ok((back, rate)) = nodus_core::voice::decode(&bytes) {
+            assert_eq!((rate, back.len()), (nodus_core::voice::RATE, ulaw.len()));
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "файл не дошёл");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = cb;
+}
