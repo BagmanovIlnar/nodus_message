@@ -60,6 +60,11 @@ pub fn tr(s: &str) -> String {
         }
         "Код безопасности сверен" => "Safety code verified",
         "Админ" => "Admin",
+        "в сети" => "online",
+        "не в сети" => "offline",
+        "печатает…" => "typing…",
+        "Команда Nodus" => "Nodus Team",
+        "Дизайн-чат" => "Design chat",
         "Вы" => "You",
         "Отмена" => "Cancel",
         // Звонок.
