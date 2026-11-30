@@ -4,3 +4,4 @@ target/
 crates/nodus-protocol/fuzz/target/
 crates/nodus-protocol/fuzz/corpus/
 crates/nodus-protocol/fuzz/artifacts/
+.idea/
