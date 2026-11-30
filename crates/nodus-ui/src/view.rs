@@ -735,17 +735,38 @@ fn group_info_overlay<'a>(app: &'a App) -> El<'a> {
         .unwrap_or_default()
         .into_iter()
         .map(|m| {
+            let i_admin = app
+                .members
+                .get(&id)
+                .is_some_and(|ms| ms.iter().any(|x| x.me && x.admin));
             let button: El<'a> = if m.me {
                 text("").size(13.0).into()
+            } else if i_admin {
+                row![
+                    if m.admin {
+                        text("").size(13.0).into()
+                    } else {
+                        sheet_button("Админ", p, Message::GroupAdmin(id, m.aid.clone()))
+                    },
+                    sheet_button("Исключить", p, Message::GroupRemove(id, m.aid.clone())),
+                ]
+                .spacing(6.0)
+                .into()
             } else {
-                sheet_button("Исключить", p, Message::GroupRemove(id, m.aid))
+                text("").size(13.0).into()
             };
             row![
                 text(m.name).size(13.0).color(p.window_fg),
+                if m.admin {
+                    text("· админ").size(12.0).color(p.accent)
+                } else {
+                    text("").size(12.0)
+                },
                 space::horizontal(),
                 button,
             ]
             .align_y(Alignment::Center)
+            .spacing(6.0)
             .into()
         })
         .collect();
@@ -1974,6 +1995,12 @@ fn time_block(m: &Msg, color: Color, p: Palette) -> El<'static> {
             _ => p.out_icon,
         };
         r = r.push(tick_icon(state, tick_color, 15.0));
+        // В группе — кто ещё не прочитал (все прочитали — галочки синеют).
+        if let Some((n, total)) = m.read
+            && n < total
+        {
+            r = r.push(text(format!("Прочитано {n}")).size(11.0).color(color));
+        }
     }
     r.into()
 }

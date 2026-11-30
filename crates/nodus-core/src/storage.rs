@@ -17,10 +17,11 @@ pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 /// Страница базы. Новый `-wal` всегда с ней; WAL с другой страницей — не наш.
 const PAGE_SIZE: u32 = 4096;
 
-const MSG_FIELDS: &str = "m.id, m.conversation_id, m.sender, m.at, m.text, m.attachment, m.reply_to, m.edited, m.service, o.state, m.forwarded_from, f.len, f.got";
+const MSG_FIELDS: &str = "m.id, m.conversation_id, m.sender, m.at, m.text, m.attachment, m.reply_to, m.edited, m.service, o.state, m.forwarded_from, f.len, f.got, (SELECT COUNT(*) FROM receipts r WHERE r.message_id = m.id AND r.read = 1), (SELECT COUNT(*) FROM members x WHERE x.conversation_id = m.conversation_id) - 1";
 const MSG_COLUMNS: &str = concat!(
     "SELECT ",
-    "m.id, m.conversation_id, m.sender, m.at, m.text, m.attachment, m.reply_to, m.edited, m.service, o.state, m.forwarded_from, f.len, f.got",
+    "m.id, m.conversation_id, m.sender, m.at, m.text, m.attachment, m.reply_to, m.edited, m.service, o.state, m.forwarded_from, f.len, f.got,",
+    " (SELECT COUNT(*) FROM receipts r WHERE r.message_id = m.id AND r.read = 1), (SELECT COUNT(*) FROM members x WHERE x.conversation_id = m.conversation_id) - 1",
     " FROM messages m LEFT JOIN outbox o ON o.message_id = m.id LEFT JOIN files f ON f.message_id = m.id"
 );
 
@@ -683,23 +684,64 @@ pub(crate) fn create_group(
     Ok(conv)
 }
 
-/// Состав группы целиком: прежний заменяется.
+/// Состав группы целиком: прежний заменяется, флаги администраторов остаются.
 pub(crate) fn set_members(
     conn: &Connection,
     conversation_id: i64,
     members: &[(Vec<u8>, String)],
 ) -> Result<(), Error> {
+    let admins = admins(conn, conversation_id)?;
     conn.execute(
         "DELETE FROM members WHERE conversation_id = ?1",
         [conversation_id],
     )?;
     let mut stmt = conn.prepare_cached(
-        "INSERT INTO members (conversation_id, aid, name) VALUES (?1, ?2, ?3)
+        "INSERT INTO members (conversation_id, aid, name, admin) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (conversation_id, aid) DO UPDATE SET name = excluded.name",
     )?;
     for (aid, name) in members {
-        stmt.execute(params![conversation_id, aid, name])?;
+        stmt.execute(params![conversation_id, aid, name, admins.contains(aid)])?;
     }
+    Ok(())
+}
+
+/// Администраторы группы по порядку добавления.
+pub(crate) fn admins(conn: &Connection, conversation_id: i64) -> Result<Vec<Vec<u8>>, Error> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT aid FROM members WHERE conversation_id = ?1 AND admin = 1 ORDER BY rowid",
+    )?;
+    let rows = stmt.query_map([conversation_id], |r| r.get(0))?;
+    rows.map(|r| r.map_err(Error::from)).collect()
+}
+
+/// Администраторы — ровно `list` (из тех, кто в составе).
+pub(crate) fn set_admins(
+    conn: &Connection,
+    conversation_id: i64,
+    list: &[Vec<u8>],
+) -> Result<(), Error> {
+    conn.execute(
+        "UPDATE members SET admin = 0 WHERE conversation_id = ?1",
+        [conversation_id],
+    )?;
+    let mut stmt = conn
+        .prepare_cached("UPDATE members SET admin = 1 WHERE conversation_id = ?1 AND aid = ?2")?;
+    for aid in list {
+        stmt.execute(params![conversation_id, aid])?;
+    }
+    Ok(())
+}
+
+/// Администраторов не осталось (ушёл или исключён) — первый по добавлению
+/// становится им; правило одинаковое у всех, поэтому без рассылки.
+pub(crate) fn ensure_admin(conn: &Connection, conversation_id: i64) -> Result<(), Error> {
+    conn.execute(
+        "UPDATE members SET admin = 1 WHERE rowid = (
+             SELECT rowid FROM members WHERE conversation_id = ?1 ORDER BY rowid LIMIT 1)
+         AND conversation_id = ?1
+         AND NOT EXISTS (SELECT 1 FROM members WHERE conversation_id = ?1 AND admin = 1)",
+        [conversation_id],
+    )?;
     Ok(())
 }
 
@@ -1167,7 +1209,9 @@ fn message_at(r: &rusqlite::Row<'_>, off: usize) -> rusqlite::Result<Message> {
     let col = |i: usize| i + off;
     let (edited, service) = (r.get::<_, i64>(col(7))?, r.get::<_, i64>(col(8))?);
     let state: Option<i64> = r.get(col(9))?;
+    let (read_by, read_total): (i64, i64) = (r.get(col(13))?, r.get(col(14))?);
     Ok(Message {
+        read: (read_total > 0).then_some((read_by, read_total)),
         id: r.get(col(0))?,
         conversation_id: r.get(col(1))?,
         sender: r.get(col(2))?,

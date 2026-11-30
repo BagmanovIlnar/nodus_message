@@ -104,9 +104,13 @@ pub enum Command {
     GroupMembers {
         conversation_id: i64,
     },
-    /// Исключить участника из группы (коммит MLS от нас; любой участник может —
-    /// до подписанного списка админов).
+    /// Исключить участника из группы (коммит MLS от нас; только администратор).
     GroupRemove {
+        conversation_id: i64,
+        member: Vec<u8>,
+    },
+    /// Назначить участника администратором (только администратор).
+    GroupAdmin {
         conversation_id: i64,
         member: Vec<u8>,
     },
@@ -836,6 +840,7 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
                 return Err(Error::Invalid("это не группа".into()));
             }
             let me = c.mls.aid.clone();
+            let admins = storage::admins(&conn, conversation_id)?;
             Reply::Members(
                 storage::members(&conn, conversation_id)?
                     .into_iter()
@@ -847,6 +852,7 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
                             } else {
                                 name
                             },
+                            admin: admins.contains(&aid),
                             aid,
                             me,
                         }
@@ -864,9 +870,41 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
             if member == c.mls.aid {
                 c.leave_group(&conv, emit)?;
             } else {
+                if !storage::admins(&conn, conversation_id)?.contains(&c.mls.aid) {
+                    return Err(Error::Invalid(
+                        "Исключать участников может только администратор".into(),
+                    ));
+                }
                 let group = GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default());
                 c.issue_removal(&conv, &group, &member, emit)?;
             }
+            Reply::Ok
+        }
+        Command::GroupAdmin {
+            conversation_id,
+            member,
+        } => {
+            let conv = storage::conversation(&conn, conversation_id)?
+                .filter(|g| g.kind.is_group())
+                .ok_or_else(|| Error::Invalid("это не группа".into()))?;
+            let mut list = storage::admins(&conn, conversation_id)?;
+            if !list.contains(&c.mls.aid) {
+                return Err(Error::Invalid(
+                    "Назначать администраторов может только администратор".into(),
+                ));
+            }
+            if !list.contains(&member)
+                && storage::members(&conn, conversation_id)?
+                    .iter()
+                    .any(|(a, _)| *a == member)
+            {
+                list.push(member);
+            }
+            storage::set_admins(&conn, conversation_id, &list)?;
+            let group = GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default());
+            let wire = c.mls.encrypt(&group, &App::Admins(list))?;
+            c.forward(&conv, &wire, None, emit);
+            emit(EventData::ConversationUpdated(conv));
             Reply::Ok
         }
         Command::CreateGroup { name, members } => {
@@ -1906,6 +1944,10 @@ impl Core {
                 }
             }
             App::Leave => self.remove_member(&conv, &group, &from, emit)?,
+            App::Admins(list) => {
+                storage::set_admins(&self.conn, conv.id, &list)?;
+                emit(EventData::ConversationUpdated(conv.clone()));
+            }
             App::Roster(names) => {
                 // Имена — только для тех, кто уже в составе; пустые не трогаем.
                 let mut all = storage::members(&self.conn, conv.id)?;
@@ -3438,6 +3480,8 @@ impl Core {
                     &names,
                     self.now(),
                 )?;
+                // Создатель — первый администратор.
+                storage::set_admins(&self.conn, conv.id, std::slice::from_ref(&self.mls.aid))?;
                 (conv, group, welcome, names, None)
             }
             Some(id) => {
@@ -3478,6 +3522,14 @@ impl Core {
             let wire = self.mls.encrypt(&group, &App::Roster(members.clone()))?;
             self.forward(&conv, &wire, None, emit);
         }
+        // Кто администратор — внутри MLS: новичок узнаёт после Welcome.
+        let admins: Vec<Vec<u8>> = storage::admins(&self.conn, conv.id)?
+            .into_iter()
+            .filter(|a| *a != self.mls.aid)
+            .chain(std::iter::once(self.mls.aid.clone()))
+            .collect();
+        let wire = self.mls.encrypt(&group, &App::Admins(admins))?;
+        self.forward(&conv, &wire, None, emit);
         emit(EventData::ConversationUpdated(conv));
         Ok(())
     }
@@ -3569,7 +3621,8 @@ impl Core {
                 (a, name)
             })
             .collect::<Vec<_>>();
-        storage::set_members(&self.conn, conv.id, &names)
+        storage::set_members(&self.conn, conv.id, &names)?;
+        storage::ensure_admin(&self.conn, conv.id)
     }
 
     /// Квитанция на сообщение: в группе — внутри MLS всем (`GroupAck`, дойдёт

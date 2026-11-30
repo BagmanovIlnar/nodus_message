@@ -65,6 +65,7 @@ fn migrations_apply_backup_and_checksum() {
     assert_eq!(
         history(&conn),
         [
+            "admins",
             "files",
             "groups",
             "identity",
@@ -106,7 +107,7 @@ fn migrations_apply_backup_and_checksum() {
              ALTER TABLE conversations DROP COLUMN accepted;
              ALTER TABLE messages DROP COLUMN forwarded_from;
              DELETE FROM refinery_schema_history
-                 WHERE name IN ('groups', 'identity', 'trust', 'requests_forward', 'files');",
+                 WHERE name IN ('admins', 'groups', 'identity', 'trust', 'requests_forward', 'files');",
         )
         .unwrap();
     drop(open(&path, &key).unwrap());
@@ -122,7 +123,7 @@ fn migrations_apply_backup_and_checksum() {
     assert!(columns(&conn).contains(&"trust".to_string()));
     assert!(columns(&conn).contains(&"accepted".to_string()));
     assert!(tables(&conn).contains(&"members".to_string()));
-    assert_eq!(history(&conn).len(), 7);
+    assert_eq!(history(&conn).len(), 8);
 
     // Контрольная сумма применённой миграции не сошлась — база не открывается.
     conn.execute(
@@ -2768,4 +2769,132 @@ fn group_message_waits_in_relay_spool_for_absent_member() {
         |d| matches!(d, EventData::MessageUpdated(m) if m.id == sent.id && acked(m)),
     );
     relay.stop();
+}
+
+/// Администраторы группы (M6): создатель — первый админ, список едет внутри
+/// MLS (`App::Admins`); не админ исключать не может, админ назначает админа, и
+/// тот уже может исключать; когда админ уходит — первый по добавлению становится им.
+#[test]
+fn group_admins_are_signed_inside_mls() {
+    let dir = fresh_dir("group-admins");
+    let (a, b, c) = (
+        open_in(&dir, "a.db", 1),
+        open_in(&dir, "b.db", 2),
+        open_in(&dir, "c.db", 3),
+    );
+    let (mut ea, mut eb, mut ec) = (a.subscribe(), b.subscribe(), c.subscribe());
+    for (e, name) in [(&a, "Алиса"), (&b, "Боб"), (&c, "Кэрол")] {
+        e.call_blocking(Command::SetSetting {
+            key: "profile.name".into(),
+            value: name.into(),
+        })
+        .unwrap();
+    }
+    let addr_b = listening(&b);
+    let addr_c = listening(&c);
+    let _ = listening(&a);
+    let dm = |rx: &mut Rx| {
+        wait_until(
+            rx,
+            |d| matches!(d, EventData::ConversationUpdated(c) if c.is_secured() && !c.kind.is_group()),
+        )
+        .into_conversation()
+    };
+    a.call_blocking(Command::Connect { target: addr_b })
+        .unwrap();
+    a.call_blocking(Command::Connect { target: addr_c })
+        .unwrap();
+    let _ = (dm(&mut eb), dm(&mut ec));
+    let mut mine = Vec::new();
+    wait_until(&mut ea, |d| {
+        if let EventData::ConversationUpdated(c) = d
+            && c.is_secured()
+            && !mine.iter().any(|x: &Conversation| x.id == c.id)
+        {
+            mine.push(c.clone());
+        }
+        mine.len() == 2
+    });
+    let mine = |who: &str| mine.iter().find(|c| c.title == who).unwrap().id;
+    let (mut bob_up, mut carol_up) = (false, false);
+    wait_until(&mut ea, |d| {
+        bob_up |= online(d, mine("Боб"), true);
+        carol_up |= online(d, mine("Кэрол"), true);
+        bob_up && carol_up
+    });
+    a.call_blocking(Command::CreateGroup {
+        name: "Админы".into(),
+        members: vec![mine("Боб"), mine("Кэрол")],
+    })
+    .unwrap();
+    let (ga, gb, gc) = (
+        group_chat(&mut ea, "Админы"),
+        group_chat(&mut eb, "Админы"),
+        group_chat(&mut ec, "Админы"),
+    );
+    for (e, id) in [(&a, ga.id), (&b, gb.id), (&c, gc.id)] {
+        wait_members(e, id, 3);
+    }
+    let admin_of = |e: &Engine, id: i64| -> Vec<String> {
+        let Reply::Members(ms) = e
+            .call_blocking(Command::GroupMembers {
+                conversation_id: id,
+            })
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        ms.into_iter()
+            .filter(|m| m.admin)
+            .map(|m| m.name.replace(" (вы)", ""))
+            .collect()
+    };
+    assert_eq!(admin_of(&a, ga.id), ["Алиса"], "создатель — админ");
+    // Список админов доехал внутри MLS всем.
+    for (e, id) in [(&b, gb.id), (&c, gc.id)] {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while admin_of(e, id).is_empty() {
+            assert!(std::time::Instant::now() < deadline, "админ не доехал");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    // Боб не админ: исключить Кэрол не может; Алиса назначает Боба — теперь может.
+    let carol_aid = member_aid(&b, gb.id, "Кэрол");
+    let err = b
+        .call_blocking(Command::GroupRemove {
+            conversation_id: gb.id,
+            member: carol_aid.clone(),
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("администратор"), "{err}");
+    let bob_aid = member_aid(&a, ga.id, "Боб");
+    a.call_blocking(Command::GroupAdmin {
+        conversation_id: ga.id,
+        member: bob_aid.clone(),
+    })
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while admin_of(&b, gb.id).len() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "назначение не доехало"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    b.call_blocking(Command::GroupRemove {
+        conversation_id: gb.id,
+        member: carol_aid,
+    })
+    .unwrap();
+    wait_members(&a, ga.id, 2);
+    wait_members(&b, gb.id, 2);
+    // Алиса вышла — Боб остался админом (единственный участник).
+    a.call_blocking(Command::GroupRemove {
+        conversation_id: ga.id,
+        member: member_aid(&b, gb.id, "Алиса"),
+    })
+    .unwrap();
+    wait_members(&b, gb.id, 1);
+    assert_eq!(admin_of(&b, gb.id), ["Боб"]);
+    let _ = ec;
 }

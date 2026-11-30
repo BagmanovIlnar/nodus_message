@@ -106,6 +106,8 @@ pub struct Message {
     pub edited: bool,
     /// Переслано из другого чата — от кого (своё пересланное без подписи).
     pub forwarded_from: Option<String>,
+    /// В группе: сколько участников прочитали из скольких (без нас).
+    pub read: Option<(i64, i64)>,
     pub service: bool,
     /// Состояние вложения, если оно есть.
     pub file: Option<FileState>,
@@ -184,6 +186,8 @@ pub struct Member {
     pub name: String,
     pub aid: Vec<u8>,
     pub me: bool,
+    /// Администратор группы (создатель — первый).
+    pub admin: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

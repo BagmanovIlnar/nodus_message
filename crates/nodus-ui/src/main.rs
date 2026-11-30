@@ -66,6 +66,7 @@ pub enum Message {
     GroupMembers(i64, std::result::Result<Vec<nodus_core::Member>, String>),
     /// Исключить участника группы.
     GroupRemove(i64, Vec<u8>),
+    GroupAdmin(i64, Vec<u8>),
     RequestAccept(i64),
     /// Файл с приглашением (ссылка в тексте или QR на картинке): кнопка в окне
     /// «Новый чат» и перетаскивание файла на окно.
@@ -791,6 +792,7 @@ impl App {
                     reply_to,
                     edited: false,
                     forwarded_from: None,
+                    read: None,
                     service: false,
                     file: None,
                     state: Some(OutboxState::QueuedLocal),
@@ -831,6 +833,7 @@ impl App {
                     reply_to,
                     edited: false,
                     forwarded_from: None,
+                    read: None,
                     service: false,
                     file: None,
                     state: Some(OutboxState::QueuedLocal),
@@ -1638,6 +1641,17 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             return call(
                 &app.engine,
                 Command::GroupRemove {
+                    conversation_id: id,
+                    member,
+                },
+            )
+            .then(move |_| group_members(&engine, id));
+        }
+        Message::GroupAdmin(id, member) => {
+            let engine = app.engine.clone();
+            return call(
+                &app.engine,
+                Command::GroupAdmin {
                     conversation_id: id,
                     member,
                 },
@@ -3205,6 +3219,7 @@ mod tests {
             reply_to: None,
             edited: false,
             forwarded_from: None,
+            read: None,
             service: false,
             file: None,
             state: None,
@@ -3437,16 +3452,19 @@ mod tests {
                 100_002,
                 Ok(vec![
                     nodus_core::Member {
+                        admin: false,
                         name: "Алиса (вы)".into(),
                         aid: vec![1],
                         me: true,
                     },
                     nodus_core::Member {
+                        admin: false,
                         name: "Боб".into(),
                         aid: vec![2],
                         me: false,
                     },
                     nodus_core::Member {
+                        admin: false,
                         name: "Кэрол".into(),
                         aid: vec![3],
                         me: false,

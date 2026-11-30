@@ -240,6 +240,7 @@ impl Builder {
             reply_to: None,
             edited: false,
             forwarded_from: None,
+            read: None,
             service: false,
             file: None,
             // У своих сообщений «прочитано», у входящих галочек не бывает.
