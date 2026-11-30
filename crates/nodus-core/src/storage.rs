@@ -505,14 +505,15 @@ pub(crate) fn mark_sent(
         "UPDATE outbox
          SET state = ?4, attempts = attempts + 1, next_attempt_at = ?2 + (?3 << MIN(attempts, 6)),
              error = NULL
-         WHERE message_id = ?1 AND state IN (?5, ?6, ?4)",
+         WHERE message_id = ?1 AND state IN (?5, ?6, ?4, ?7)",
         params![
             message_id,
             now,
             timeout_ms,
             OutboxState::SentToPeer as i64,
             OutboxState::QueuedLocal as i64,
-            OutboxState::Encrypted as i64
+            OutboxState::Encrypted as i64,
+            OutboxState::StoredAtRelay as i64
         ],
     )? > 0)
 }
@@ -573,19 +574,64 @@ pub(crate) fn expire_outbox(conn: &Connection, message_id: i64) -> Result<(), Er
     Ok(())
 }
 
-/// Снова в очередь: счётчик попыток с нуля.
-pub(crate) fn requeue_outbox(conn: &Connection, message_id: i64) -> Result<(), Error> {
-    conn.execute(
+/// Снова в очередь: счётчик попыток с нуля; `false` — состояние не подходило.
+pub(crate) fn requeue_outbox(conn: &Connection, message_id: i64) -> Result<bool, Error> {
+    Ok(conn.execute(
         "UPDATE outbox
          SET state = ?2, attempts = 0, next_attempt_at = NULL, error = NULL
-         WHERE message_id = ?1 AND state IN (?2, ?3)",
+         WHERE message_id = ?1 AND state IN (?2, ?3, ?4)",
         params![
             message_id,
             OutboxState::Encrypted as i64,
-            OutboxState::Expired as i64
+            OutboxState::Expired as i64,
+            OutboxState::StoredAtRelay as i64
         ],
+    )? > 0)
+}
+
+/// Сдано в спул релея (из очереди, отправленного или ждущего повтора); `false` —
+/// уже подтверждено или строки нет.
+pub(crate) fn spool_outbox(conn: &Connection, message_id: i64) -> Result<bool, Error> {
+    Ok(conn.execute(
+        "UPDATE outbox SET state = ?2 WHERE message_id = ?1 AND state IN (?3, ?4, ?5, ?6)",
+        params![
+            message_id,
+            OutboxState::StoredAtRelay as i64,
+            OutboxState::QueuedLocal as i64,
+            OutboxState::Encrypted as i64,
+            OutboxState::SentToPeer as i64,
+            OutboxState::RetryWait as i64,
+        ],
+    )? > 0)
+}
+
+/// Что лежит в спуле релея и ещё не подтверждено — по номерам сообщений.
+pub(crate) fn stored_outbox(conn: &Connection, conversation_id: i64) -> Result<Vec<i64>, Error> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT message_id FROM outbox WHERE conversation_id = ?1 AND state = ?2 ORDER BY message_id",
     )?;
-    Ok(())
+    let rows = stmt.query_map(
+        params![conversation_id, OutboxState::StoredAtRelay as i64],
+        |r| r.get(0),
+    )?;
+    rows.map(|r| r.map_err(Error::from)).collect()
+}
+
+/// Квитанция получателя: «доставлено», если только что не было прочитано или
+/// не провалено; `false` — состояние уже выше или строки нет.
+pub(crate) fn ack_outbox(conn: &Connection, message_id: i64) -> Result<bool, Error> {
+    Ok(conn.execute(
+        "UPDATE outbox SET state = ?2 WHERE message_id = ?1 AND state IN (?3, ?4, ?5, ?6, ?7)",
+        params![
+            message_id,
+            OutboxState::AckedByRecipient as i64,
+            OutboxState::QueuedLocal as i64,
+            OutboxState::Encrypted as i64,
+            OutboxState::Ready as i64,
+            OutboxState::SentToPeer as i64,
+            OutboxState::StoredAtRelay as i64,
+        ],
+    )? > 0)
 }
 
 /// Возвращает `false`, если строки outbox уже нет (сообщение удалено).

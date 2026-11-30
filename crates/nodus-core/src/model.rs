@@ -17,6 +17,8 @@ pub enum OutboxState {
     RetryWait,
     Expired,
     Cancelled,
+    /// Лежит у релея, адресат заберёт, когда появится (ADR‑029, спул).
+    StoredAtRelay,
 }
 
 impl OutboxState {
@@ -31,6 +33,7 @@ impl OutboxState {
             6 => Self::RetryWait,
             7 => Self::Expired,
             8 => Self::Cancelled,
+            9 => Self::StoredAtRelay,
             _ => return None,
         })
     }
@@ -41,6 +44,8 @@ impl OutboxState {
 pub enum MsgState {
     Sending,
     Sent,
+    /// Лежит у релея — получатель заберёт, когда появится (серая галочка).
+    Stored,
     Delivered,
     Read,
     Failed,
@@ -54,6 +59,7 @@ impl From<OutboxState> for MsgState {
             | OutboxState::Ready
             | OutboxState::RetryWait => Self::Sending,
             OutboxState::SentToPeer => Self::Sent,
+            OutboxState::StoredAtRelay => Self::Stored,
             OutboxState::AckedByRecipient => Self::Delivered,
             OutboxState::Read => Self::Read,
             OutboxState::Expired | OutboxState::Cancelled => Self::Failed,

@@ -1415,7 +1415,7 @@ fn tick_icon(state: MsgState, color: Color, size: f32) -> El<'static> {
     let glyph = match state {
         MsgState::Sending => CLOCK,
         MsgState::Failed => X,
-        MsgState::Sent => CHECK,
+        MsgState::Sent | MsgState::Stored => CHECK,
         MsgState::Delivered | MsgState::Read => CHECK_CHECK,
     };
     icon(glyph, color, size)
@@ -1969,6 +1969,8 @@ fn time_block(m: &Msg, color: Color, p: Palette) -> El<'static> {
         let tick_color = match state {
             MsgState::Read => p.accent,
             MsgState::Failed => p.draft_fg,
+            // Серая галочка — «передано на релей, ждёт получателя».
+            MsgState::Stored => p.row_text,
             _ => p.out_icon,
         };
         r = r.push(tick_icon(state, tick_color, 15.0));

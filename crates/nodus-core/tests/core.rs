@@ -2526,3 +2526,246 @@ fn relay_carries_chat_when_direct_address_is_dead() {
     wait_until(&mut ea, |d| online(d, conv_a.id, false));
     relay.stop();
 }
+
+/// Офлайн‑доставка через спул релея (M4): Боб ушёл, адрес мёртв — сообщение
+/// сдаётся релею («передано»), Боб при регистрации забирает его без единого
+/// соединения с Алисой, квитанция летит тем же спулом — у Алисы «доставлено».
+#[test]
+fn relay_spool_delivers_when_recipient_was_away() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = nodus_relay::serve(listener).unwrap();
+    let relay_addr = relay.local_addr().unwrap().to_string();
+    let dir = fresh_dir("relay-spool");
+    let (a, b) = (open_in(&dir, "a.db", 1), open_in(&dir, "b.db", 2));
+    let (mut ea, mut eb) = (a.subscribe(), b.subscribe());
+    for (e, name) in [(&a, "Алиса"), (&b, "Боб")] {
+        e.call_blocking(Command::SetSetting {
+            key: "profile.name".into(),
+            value: name.into(),
+        })
+        .unwrap();
+    }
+    // Знакомство по прямой связи, затем оба у релея.
+    let (url, _) = invite(&a);
+    b.call_blocking(Command::Connect { target: url }).unwrap();
+    let (ca, cb) = (secured(&mut ea), secured(&mut eb));
+    for e in [&a, &b] {
+        e.call_blocking(Command::SetSetting {
+            key: "relay.address".into(),
+            value: relay_addr.clone(),
+        })
+        .unwrap();
+    }
+    for rx in [&mut ea, &mut eb] {
+        assert!(matches!(
+            wait_until(rx, |d| matches!(
+                d,
+                EventData::Relay {
+                    connected: true,
+                    ..
+                }
+            )),
+            EventData::Relay {
+                connected: true,
+                ..
+            }
+        ));
+    }
+    // Боб ушёл совсем: адрес мёртв, у релея его нет — сообщение в спул.
+    drop(b);
+    drop(eb);
+    wait_until(&mut ea, |d| online(d, ca.id, false));
+    let sent = send(&a, ca.id, "ждёт тебя у релея");
+    wait_until(
+        &mut ea,
+        |d| matches!(d, EventData::MessageUpdated(m) if m.id == sent.id && m.state == Some(OutboxState::StoredAtRelay)),
+    );
+    assert_eq!(relay.stats().2, 1, "запись у релея");
+    // Боб вернулся: забрал из спула, ни одного соединения с Алисой.
+    let b = open_in(&dir, "b.db", 2);
+    let mut eb = b.subscribe();
+    b.call_blocking(Command::SetSetting {
+        key: "relay.address".into(),
+        value: relay_addr.clone(),
+    })
+    .unwrap();
+    assert!(matches!(
+        wait_until(&mut eb, |d| matches!(
+            d,
+            EventData::Relay {
+                connected: true,
+                ..
+            }
+        )),
+        EventData::Relay {
+            connected: true,
+            ..
+        }
+    ));
+    let EventData::MessageAdded(got) = wait_until(
+        &mut eb,
+        |d| matches!(d, EventData::MessageAdded(m) if m.text == "ждёт тебя у релея"),
+    ) else {
+        unreachable!()
+    };
+    assert_eq!(got.sender, "Алиса");
+    assert_eq!(relay.stats().2, 0, "запись забрана");
+    // Алисе — «доставлено» (забрано из спула), затем квитанция MLS тем же путём.
+    wait_until(
+        &mut ea,
+        |d| matches!(d, EventData::MessageUpdated(m) if m.id == sent.id && acked(m)),
+    );
+    assert!(!contact(&b, cb.id).online, "Боб не соединялся с Алисой");
+    // Оба у релея: ответ Боба идёт по каналу — «в сети», квитанция по каналу.
+    let reply = send(&b, cb.id, "получил");
+    wait_until(
+        &mut ea,
+        |d| matches!(d, EventData::MessageAdded(m) if m.text == "получил"),
+    );
+    wait_until(
+        &mut eb,
+        |d| matches!(d, EventData::MessageUpdated(m) if m.id == reply.id && acked(m)),
+    );
+    relay.stop();
+}
+
+/// Группа и спул (M4): Кэрол не было в сети, когда Алиса писала в группу, —
+/// запись ждала её у релея; вернувшись, она получила сообщение и подтвердила,
+/// ни с кем не соединяясь, — у Алисы «доставлено всем».
+#[test]
+fn group_message_waits_in_relay_spool_for_absent_member() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = nodus_relay::serve(listener).unwrap();
+    let relay_addr = relay.local_addr().unwrap().to_string();
+    let dir = fresh_dir("relay-spool-group");
+    let (a, b, c) = (
+        open_in(&dir, "a.db", 1),
+        open_in(&dir, "b.db", 2),
+        open_in(&dir, "c.db", 3),
+    );
+    let (mut ea, mut eb, mut ec) = (a.subscribe(), b.subscribe(), c.subscribe());
+    for (e, name) in [(&a, "Алиса"), (&b, "Боб"), (&c, "Кэрол")] {
+        e.call_blocking(Command::SetSetting {
+            key: "profile.name".into(),
+            value: name.into(),
+        })
+        .unwrap();
+    }
+    let addr_b = listening(&b);
+    let addr_c = listening(&c);
+    let _ = listening(&a);
+    let dm = |rx: &mut Rx| {
+        wait_until(
+            rx,
+            |d| matches!(d, EventData::ConversationUpdated(c) if c.is_secured() && !c.kind.is_group()),
+        )
+        .into_conversation()
+    };
+    a.call_blocking(Command::Connect { target: addr_b })
+        .unwrap();
+    a.call_blocking(Command::Connect { target: addr_c })
+        .unwrap();
+    let _ = (dm(&mut eb), dm(&mut ec));
+    let mut mine = Vec::new();
+    wait_until(&mut ea, |d| {
+        if let EventData::ConversationUpdated(c) = d
+            && c.is_secured()
+            && !mine.iter().any(|x: &Conversation| x.id == c.id)
+        {
+            mine.push(c.clone());
+        }
+        mine.len() == 2
+    });
+    let mine = |who: &str| mine.iter().find(|c| c.title == who).unwrap().id;
+    let (mut bob_up, mut carol_up) = (false, false);
+    wait_until(&mut ea, |d| {
+        bob_up |= online(d, mine("Боб"), true);
+        carol_up |= online(d, mine("Кэрол"), true);
+        bob_up && carol_up
+    });
+    a.call_blocking(Command::CreateGroup {
+        name: "Ретрит".into(),
+        members: vec![mine("Боб"), mine("Кэрол")],
+    })
+    .unwrap();
+    let (ga, gb, gc) = (
+        group_chat(&mut ea, "Ретрит"),
+        group_chat(&mut eb, "Ретрит"),
+        group_chat(&mut ec, "Ретрит"),
+    );
+    for (e, id) in [(&a, ga.id), (&b, gb.id), (&c, gc.id)] {
+        wait_members(e, id, 3);
+    }
+    for e in [&a, &b, &c] {
+        e.call_blocking(Command::SetSetting {
+            key: "relay.address".into(),
+            value: relay_addr.clone(),
+        })
+        .unwrap();
+    }
+    for rx in [&mut ea, &mut eb, &mut ec] {
+        assert!(matches!(
+            wait_until(rx, |d| matches!(
+                d,
+                EventData::Relay {
+                    connected: true,
+                    ..
+                }
+            )),
+            EventData::Relay {
+                connected: true,
+                ..
+            }
+        ));
+    }
+    // Кэрол ушла совсем: сообщение группы Бобу — по соединению, Кэрол — в спул.
+    drop(c);
+    drop(ec);
+    wait_until(&mut ea, |d| online(d, mine("Кэрол"), false));
+    let sent = send(&a, ga.id, "собираемся в пятницу");
+    wait_until(
+        &mut eb,
+        |d| matches!(d, EventData::MessageAdded(m) if m.text == "собираемся в пятницу"),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while relay.stats().2 == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "запись не дошла до спула"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // Кэрол вернулась — забрала сообщение из спула и подтвердила тем же путём.
+    let c = open_in(&dir, "c.db", 3);
+    let mut ec = c.subscribe();
+    c.call_blocking(Command::SetSetting {
+        key: "relay.address".into(),
+        value: relay_addr.clone(),
+    })
+    .unwrap();
+    assert!(matches!(
+        wait_until(&mut ec, |d| matches!(
+            d,
+            EventData::Relay {
+                connected: true,
+                ..
+            }
+        )),
+        EventData::Relay {
+            connected: true,
+            ..
+        }
+    ));
+    let EventData::MessageAdded(got) = wait_until(
+        &mut ec,
+        |d| matches!(d, EventData::MessageAdded(m) if m.text == "собираемся в пятницу"),
+    ) else {
+        unreachable!()
+    };
+    assert_eq!(got.sender, "Алиса");
+    wait_until(
+        &mut ea,
+        |d| matches!(d, EventData::MessageUpdated(m) if m.id == sent.id && acked(m)),
+    );
+    relay.stop();
+}

@@ -58,8 +58,46 @@ pub enum RelayFrame {
     Close {
         pipe: u64,
     },
+    /// Клиент → релею: сохранить для `to`, пока тот не заберет (M4, офлайн‑доставка):
+    /// `message` — номер сообщения отправителя, вернётся в `Delivered`; `bytes` —
+    /// не больше [`RELAY_CHUNK`], внутри кадр `Mls` (релею недоступен).
+    Store {
+        to: Vec<u8>,
+        message: u64,
+        bytes: Vec<u8>,
+    },
+    /// Реле → отправителю: принято на хранение.
+    Stored {
+        message: u64,
+    },
+    /// Реле → отправителю: не принято — квота, размер или адресат — это вы.
+    Rejected {
+        message: u64,
+    },
+    /// Реле → получателю: накопленное (при регистрации и когда вы в сети).
+    Spooled {
+        items: Vec<SpoolItem>,
+    },
+    /// Получатель → релею: забрано, удалить; отправителю (если в сети) — `Delivered`.
+    SpoolAck {
+        ids: Vec<u64>,
+    },
+    /// Реле → отправителю: получатель забрал сообщения.
+    Delivered {
+        to: Vec<u8>,
+        messages: Vec<u64>,
+    },
     Ping,
     Pong,
+}
+
+/// Одна запись спула: от кого, номер сообщения отправителя и байты кадра.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpoolItem {
+    pub id: u64,
+    pub from: Vec<u8>,
+    pub message: u64,
+    pub bytes: Vec<u8>,
 }
 
 /// Кадр релея в байты (varint длины + postcard, как кадры транспорта).

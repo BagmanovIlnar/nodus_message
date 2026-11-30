@@ -33,6 +33,24 @@ pub(crate) struct Link {
     pub(crate) control: TcpStream,
 }
 
+impl Link {
+    /// В спул релея: `to` заберёт, когда появится (ADR‑029, M4).
+    pub(crate) fn store(&self, to: &[u8], message: i64, bytes: Vec<u8>) -> Result<(), ()> {
+        self.out
+            .send(RelayFrame::Store {
+                to: to.to_vec(),
+                message: message.max(0) as u64,
+                bytes,
+            })
+            .map_err(|_| ())
+    }
+
+    /// Записи спула получены и обработаны — можно удалить.
+    pub(crate) fn spool_ack(&self, ids: Vec<u64>) {
+        let _ = self.out.send(RelayFrame::SpoolAck { ids });
+    }
+}
+
 /// Подключиться к релею; результат — событием (`RelayUp` / `RelayDown`).
 pub(crate) fn connect(address: String, generation: u64, tx: mpsc::Sender<Input>) {
     std::thread::Builder::new()
@@ -213,11 +231,43 @@ fn reader(
             RelayFrame::Close { pipe } => {
                 sinks.remove(&pipe); // приёмник канала упал — читатель соединения увидит EOF
             }
+            RelayFrame::Stored { message } => {
+                if send(Input::RelayStored {
+                    generation,
+                    message,
+                }) {
+                    return;
+                }
+            }
+            RelayFrame::Rejected { message } => {
+                if send(Input::RelayRejected {
+                    generation,
+                    message,
+                }) {
+                    return;
+                }
+            }
+            RelayFrame::Spooled { items } => {
+                if send(Input::RelaySpooled { generation, items }) {
+                    return;
+                }
+            }
+            RelayFrame::Delivered { to, messages } => {
+                if send(Input::RelayDelivered {
+                    generation,
+                    to,
+                    messages,
+                }) {
+                    return;
+                }
+            }
             RelayFrame::Pong
             | RelayFrame::Ping
             | RelayFrame::Hello { .. }
             | RelayFrame::Proof { .. }
-            | RelayFrame::Open { .. } => {}
+            | RelayFrame::Open { .. }
+            | RelayFrame::Store { .. }
+            | RelayFrame::SpoolAck { ids: _ } => {}
         }
     }
 }

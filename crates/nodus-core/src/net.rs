@@ -121,10 +121,15 @@ pub(crate) enum Frame {
 }
 
 pub(crate) fn write(stream: &mut impl Write, frame: &Frame) -> io::Result<()> {
+    stream.write_all(&encode(frame)?)
+}
+
+/// Кадр в байты провода — как уходит в сокет (спул релея хранит именно это).
+pub(crate) fn encode(frame: &Frame) -> io::Result<Vec<u8>> {
     let body = postcard::to_stdvec(frame).map_err(io::Error::other)?;
     let mut wire = Vec::with_capacity(body.len() + 5);
     framing::encode(&body, &mut wire).map_err(io::Error::other)?;
-    stream.write_all(&wire)
+    Ok(wire)
 }
 
 /// Следующий кадр; `dec` помнит недошедшие байты между вызовами.

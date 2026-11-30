@@ -2,13 +2,18 @@
 //! приветствием с доказательством свежести (`NODUS-RELAY-v1`), затем открывают
 //! каналы («пайпы») к другим AID — релей переносит байты каналов как есть.
 //! Внутри канала — рукопожатие и MLS самих сторон: релей видит только кто с кем,
-//! сколько и когда. Потоки std, как в ядре: по потоку на соединение.
-//! ponytail: реестр в памяти, без персистентности и спула — офлайн-доставка
-//! (store-and-forward шифротекстов) отдельным заходом; широковещательные
-//! Joined/Left всем — при сотнях клиентов сделать подписки по контактам.
+//! сколько и когда. Потоки std, как в ядре: по потоку на соединение. Спул (M4):
+//! `Store` держит записи для офлайн‑адресата до его регистрации, `SpoolAck`
+//! удаляет, отправителю (если в сети) — `Delivered`. Записи — шифротексты MLS,
+//! релею недоступные.
+//! ponytail: реестр и спул в памяти (перезапуск релея теряет накопленное;
+//! персистентность — когда появится второй релей), квоты фиксированные,
+//! широковещательные Joined/Left всем — при сотнях клиентов сделать подписки по
+//! контактам.
 
 use nodus_protocol::RelayFrame;
 use nodus_protocol::nodus::protocol::v1::Hello;
+use nodus_protocol::relay::SpoolItem;
 use prost::Message;
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -25,6 +30,12 @@ const REGISTER_TIMEOUT: Duration = Duration::from_secs(15);
 const IDLE: Duration = Duration::from_secs(90);
 /// Запись одному клиенту не должна держать остальных.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Спул: записей и байт на адресата, срок хранения.
+const SPOOL_MAX_ITEMS: usize = 200;
+const SPOOL_MAX_BYTES: usize = 32 * 1024 * 1024;
+const SPOOL_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
+/// Одним `Spooled` не больше этого: декодер клиента читает кадры по 16 КиБ.
+const SPOOL_CHUNK: usize = 512 * 1024;
 
 struct Peer {
     writer: Arc<Mutex<TcpStream>>,
@@ -33,11 +44,67 @@ struct Peer {
     pipes: Vec<u64>,
 }
 
+/// Запись спула с временем помещения.
+struct Spooled {
+    id: u64,
+    from: Aid,
+    message: u64,
+    bytes: Vec<u8>,
+    at: std::time::Instant,
+}
+
 #[derive(Default)]
 struct Registry {
     peers: HashMap<Aid, Peer>,
     /// Канал → его стороны.
     pipes: HashMap<u64, (Aid, Aid)>,
+    /// Спул: адресат → накопленное.
+    spool: HashMap<Aid, Vec<Spooled>>,
+    next_item: u64,
+}
+
+impl Registry {
+    /// Спул адресата одним кадром (без протухших), не больше `SPOOL_CHUNK` байт.
+    fn spool_items(&mut self, aid: &Aid) -> Vec<SpoolItem> {
+        let Some(list) = self.spool.get_mut(aid) else {
+            return Vec::new();
+        };
+        list.retain(|s| s.at.elapsed() < SPOOL_TTL);
+        let mut total = 0;
+        let n = list
+            .iter()
+            .take_while(|s| {
+                let fits = total + s.bytes.len() <= SPOOL_CHUNK;
+                if fits {
+                    total += s.bytes.len();
+                }
+                fits
+            })
+            .count();
+        list.iter()
+            .take(n)
+            .map(|s| SpoolItem {
+                id: s.id,
+                from: s.from.to_vec(),
+                message: s.message,
+                bytes: s.bytes.clone(),
+            })
+            .collect()
+    }
+}
+
+/// Отдать адресату его спул, если он в сети и спул не пуст.
+fn push_spool(reg: &Mutex<Registry>, aid: &Aid) {
+    let (writer, items) = {
+        let mut r = reg.lock().unwrap();
+        let Some(writer) = r.peers.get(aid).map(|p| p.writer.clone()) else {
+            return;
+        };
+        (writer, r.spool_items(aid))
+    };
+    if !items.is_empty() {
+        send(&writer, &RelayFrame::Spooled { items });
+    }
 }
 
 /// Работающий релей: адрес и остановка (закрывает слушатель; живые сессии
@@ -53,10 +120,14 @@ impl Relay {
         self.listener.local_addr()
     }
 
-    /// Сколько клиентов и каналов сейчас.
-    pub fn stats(&self) -> (usize, usize) {
+    /// Сколько клиентов, каналов и записей спула сейчас.
+    pub fn stats(&self) -> (usize, usize, usize) {
         let r = self.reg.lock().unwrap();
-        (r.peers.len(), r.pipes.len())
+        (
+            r.peers.len(),
+            r.pipes.len(),
+            r.spool.values().map(Vec::len).sum(),
+        )
     }
 
     /// Закрыть слушатель и всех клиентов.
@@ -192,6 +263,7 @@ fn session(
     }
     send(&writer, &RelayFrame::Welcome { online });
     broadcast(&reg, &aid, &RelayFrame::Joined(aid.to_vec()));
+    push_spool(&reg, &aid);
     loop {
         let frame = match read(&mut stream, &mut dec) {
             Ok(f) => f,
@@ -273,6 +345,76 @@ fn session(
                     send(&w, &RelayFrame::Close { pipe });
                 }
                 drop_pipe(&reg, pipe);
+            }
+            RelayFrame::Store { to, message, bytes } => {
+                let target: Option<Aid> = to.as_slice().try_into().ok().filter(|t| *t != aid);
+                let accepted = match target {
+                    Some(t) if bytes.len() <= nodus_protocol::RELAY_CHUNK => {
+                        let mut r = reg.lock().unwrap();
+                        let next_item = r.next_item;
+                        let list = r.spool.entry(t).or_default();
+                        list.retain(|s| s.at.elapsed() < SPOOL_TTL);
+                        let bytes_total: usize = list.iter().map(|s| s.bytes.len()).sum();
+                        let decision = if list.iter().any(|s| s.message == message && s.from == aid)
+                        {
+                            true // повтор `Store` после обрыва — не дублируем
+                        } else if list.len() < SPOOL_MAX_ITEMS
+                            && bytes_total + bytes.len() <= SPOOL_MAX_BYTES
+                        {
+                            list.push(Spooled {
+                                id: next_item,
+                                from: aid,
+                                message,
+                                bytes,
+                                at: std::time::Instant::now(),
+                            });
+                            true
+                        } else {
+                            false
+                        };
+                        r.next_item = next_item + 1;
+                        decision
+                    }
+                    _ => false,
+                };
+                if accepted {
+                    // Адресат в сети — отдаём сразу, не дожидаясь его регистрации.
+                    push_spool(&reg, &target.expect("принято — адресат есть"));
+                    reply.push(RelayFrame::Stored { message });
+                } else {
+                    reply.push(RelayFrame::Rejected { message });
+                }
+            }
+            RelayFrame::SpoolAck { ids } => {
+                let mut delivered: HashMap<Aid, Vec<u64>> = HashMap::new();
+                let writers: Vec<(Arc<Mutex<TcpStream>>, Vec<u64>)> = {
+                    let mut r = reg.lock().unwrap();
+                    if let Some(list) = r.spool.get_mut(&aid) {
+                        list.retain(|s| {
+                            if ids.contains(&s.id) {
+                                delivered.entry(s.from).or_default().push(s.message);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                    delivered
+                        .into_iter()
+                        .filter_map(|(from, messages)| {
+                            r.peers.get(&from).map(|p| (p.writer.clone(), messages))
+                        })
+                        .collect()
+                };
+                for (w, messages) in writers {
+                    send(
+                        &w,
+                        &RelayFrame::Delivered {
+                            to: aid.to_vec(),
+                            messages,
+                        },
+                    );
+                }
             }
             // Ответы релея от клиента — игнорируем.
             _ => {}

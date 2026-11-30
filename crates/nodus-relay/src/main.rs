@@ -26,7 +26,7 @@ fn main() {
     let relay = nodus_relay::serve(listener).expect("не удалось запустить релей");
     loop {
         std::thread::sleep(std::time::Duration::from_secs(3600));
-        let (peers, pipes) = relay.stats();
-        eprintln!("nodus-relay: клиентов {peers}, каналов {pipes}");
+        let (peers, pipes, spooled) = relay.stats();
+        eprintln!("nodus-relay: клиентов {peers}, каналов {pipes}, в спуле {spooled}");
     }
 }

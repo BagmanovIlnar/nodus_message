@@ -285,3 +285,134 @@ fn registration_requires_fresh_valid_proof() {
         "с чужой подписью закрывают"
     );
 }
+
+#[test]
+fn spool_keeps_items_until_recipient_takes_them() {
+    let (relay, addr) = spool();
+    let mut a = register(addr, 1, 2);
+    assert_eq!(recv(&mut a), RelayFrame::Welcome { online: vec![] });
+    let b_aid = identity(3, 4).0.aid;
+    // Бота нет — запись принята на хранение; повтор не дублируется; себе и сверх
+    // размера — отказ.
+    send(
+        &mut a,
+        &RelayFrame::Store {
+            to: b_aid.clone(),
+            message: 11,
+            bytes: vec![1, 2, 3],
+        },
+    );
+    assert_eq!(recv(&mut a), RelayFrame::Stored { message: 11 });
+    send(
+        &mut a,
+        &RelayFrame::Store {
+            to: b_aid.clone(),
+            message: 11,
+            bytes: vec![1, 2, 3],
+        },
+    );
+    assert_eq!(recv(&mut a), RelayFrame::Stored { message: 11 });
+    let me = a.aid.clone();
+    send(
+        &mut a,
+        &RelayFrame::Store {
+            to: me,
+            message: 12,
+            bytes: vec![0],
+        },
+    );
+    assert_eq!(recv(&mut a), RelayFrame::Rejected { message: 12 });
+    send(
+        &mut a,
+        &RelayFrame::Store {
+            to: b_aid.clone(),
+            message: 13,
+            bytes: vec![0; nodus_protocol::RELAY_CHUNK + 1],
+        },
+    );
+    assert_eq!(recv(&mut a), RelayFrame::Rejected { message: 13 });
+    assert_eq!(relay.stats().2, 1, "в спуле одна запись");
+    // Б появляется — спул отдают при регистрации; А — «забрано».
+    let mut b = register(addr, 3, 4);
+    assert_eq!(
+        recv(&mut b),
+        RelayFrame::Welcome {
+            online: vec![a.aid.clone()]
+        }
+    );
+    let RelayFrame::Spooled { items } = recv(&mut b) else {
+        panic!("ждали Spooled")
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        (
+            items[0].from.clone(),
+            items[0].message,
+            items[0].bytes.clone()
+        ),
+        (a.aid.clone(), 11, vec![1, 2, 3])
+    );
+    send(
+        &mut b,
+        &RelayFrame::SpoolAck {
+            ids: vec![items[0].id],
+        },
+    );
+    assert_eq!(recv(&mut a), RelayFrame::Joined(b.aid.clone()));
+    assert_eq!(
+        recv(&mut a),
+        RelayFrame::Delivered {
+            to: b.aid.clone(),
+            messages: vec![11]
+        }
+    );
+    assert_eq!(relay.stats().2, 0, "запись удалена");
+    // Б в сети — новая запись отдаётся сразу, повторно не отдаётся.
+    send(
+        &mut a,
+        &RelayFrame::Store {
+            to: b.aid.clone(),
+            message: 14,
+            bytes: vec![4],
+        },
+    );
+    assert_eq!(recv(&mut a), RelayFrame::Stored { message: 14 });
+    let RelayFrame::Spooled { items } = recv(&mut b) else {
+        panic!("ждали Spooled")
+    };
+    assert_eq!((items[0].message, items[0].bytes.clone()), (14, vec![4]));
+    send(
+        &mut b,
+        &RelayFrame::SpoolAck {
+            ids: vec![items[0].id],
+        },
+    );
+    assert_eq!(
+        recv(&mut a),
+        RelayFrame::Delivered {
+            to: b.aid.clone(),
+            messages: vec![14]
+        }
+    );
+    // Квота: больше SPOOL_MAX_ITEMS записей одному адресату не берём.
+    let c_aid = identity(5, 6).0.aid;
+    let mut accepted = 0;
+    let mut rejected = 0;
+    for i in 0..250u64 {
+        send(
+            &mut a,
+            &RelayFrame::Store {
+                to: c_aid.clone(),
+                message: 1000 + i,
+                bytes: vec![7],
+            },
+        );
+        match recv(&mut a) {
+            RelayFrame::Stored { .. } => accepted += 1,
+            RelayFrame::Rejected { .. } => rejected += 1,
+            f => panic!("ждали Stored/Rejected, получили {f:?}"),
+        }
+    }
+    assert_eq!((accepted, rejected), (200, 50), "квота спула");
+    relay.stop();
+}
