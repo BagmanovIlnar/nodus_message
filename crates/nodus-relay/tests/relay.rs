@@ -416,3 +416,65 @@ fn spool_keeps_items_until_recipient_takes_them() {
     assert_eq!((accepted, rejected), (200, 50), "квота спула");
     relay.stop();
 }
+
+/// Спул на диске (`--spool-dir`): релей перезапущен — запись на месте и уходит
+/// адресату при регистрации; после `SpoolAck` в журнале её нет.
+#[test]
+fn spool_survives_relay_restart() {
+    let dir = std::env::temp_dir().join(format!("nodus-relay-spool-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (relay, addr) = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        (
+            nodus_relay::serve_with_spool(listener, Some(dir.clone())).unwrap(),
+            addr,
+        )
+    };
+    let mut a = register(addr, 1, 2);
+    assert_eq!(recv(&mut a), RelayFrame::Welcome { online: vec![] });
+    let b_aid = identity(3, 4).0.aid;
+    send(
+        &mut a,
+        &RelayFrame::Store {
+            to: b_aid.clone(),
+            message: 21,
+            bytes: vec![7, 8, 9],
+        },
+    );
+    assert_eq!(recv(&mut a), RelayFrame::Stored { message: 21 });
+    relay.stop();
+    assert!(dir.join("spool.bin").is_file(), "журнал на диске");
+    // Новый релей на другом порту, тот же каталог.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let relay = nodus_relay::serve_with_spool(listener, Some(dir.clone())).unwrap();
+    assert_eq!(relay.stats().2, 1, "запись восстановлена из журнала");
+    let mut b = register(addr, 3, 4);
+    assert_eq!(recv(&mut b), RelayFrame::Welcome { online: vec![] });
+    let RelayFrame::Spooled { items } = recv(&mut b) else {
+        panic!("ждём спул");
+    };
+    assert_eq!(
+        (items.len(), items[0].message, items[0].bytes.as_slice()),
+        (1, 21, &[7, 8, 9][..])
+    );
+    send(
+        &mut b,
+        &RelayFrame::SpoolAck {
+            ids: vec![items[0].id],
+        },
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while relay.stats().2 != 0 {
+        assert!(std::time::Instant::now() < deadline, "запись не снята");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        std::fs::read(dir.join("spool.bin")).unwrap(),
+        Vec::<u8>::new(),
+        "журнал пуст"
+    );
+    relay.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}

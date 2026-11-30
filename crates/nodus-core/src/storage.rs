@@ -1057,8 +1057,9 @@ pub(crate) fn reaction_target(
         .optional()?)
 }
 
-/// Наша строка сообщения, на которое отреагировал `author` (`id` — его номер).
-pub(crate) fn reaction_message_id(
+/// Наша строка сообщения автора `author` (`id` — его номер у автора): для
+/// реакции, закрепа и прочего, что адресует сообщение как «`(автор, номер)`».
+pub(crate) fn message_id_of(
     conn: &Connection,
     conversation_id: i64,
     author: &[u8],

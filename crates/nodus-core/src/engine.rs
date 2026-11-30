@@ -570,6 +570,7 @@ fn run(
         file_prefix,
         pulling: HashSet::new(),
         pending_group: None,
+        deferred_adds: Vec::new(),
         seen: HashSet::new(),
         seen_order: Default::default(),
         relay_addr: None,
@@ -962,7 +963,7 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
             if name.is_empty() || name.chars().count() > 64 {
                 return Err(Error::Invalid("название группы — от 1 до 64 знаков".into()));
             }
-            c.collect_key_packages(name.to_owned(), None, members)?;
+            c.collect_key_packages(name.to_owned(), None, members, emit)?;
             Reply::Ok
         }
         Command::GroupAdd {
@@ -972,7 +973,7 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
             let g = storage::conversation(&conn, conversation_id)?
                 .filter(|g| g.kind.is_group() && g.is_secured())
                 .ok_or_else(|| Error::NotFound(format!("группа {conversation_id}")))?;
-            c.collect_key_packages(g.title, Some(g.id), members)?;
+            c.collect_key_packages(g.title, Some(g.id), members, emit)?;
             Reply::Ok
         }
         Command::ConfirmSafetyCode { conversation_id } => {
@@ -996,8 +997,9 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
             conversation_id,
             message_id,
         } => {
-            let c = storage::set_pinned(&conn, conversation_id, message_id)?;
-            emit(EventData::ConversationUpdated(c.clone()));
+            let conv = storage::set_pinned(&conn, conversation_id, message_id)?;
+            emit(EventData::ConversationUpdated(conv.clone()));
+            c.pin_in_group(&conv, message_id, emit)?;
             Reply::Ok
         }
         Command::GetSettings => Reply::Settings(storage::read_settings(&conn)?),
@@ -1206,6 +1208,9 @@ struct Core {
     pulling: HashSet<i64>,
     /// Группа, по которой собираются KeyPackage участников.
     pending_group: Option<PendingGroup>,
+    /// Добавить в группу `(группа, личный чат, AID)`, когда участник появится в сети:
+    /// KeyPackage берётся только по проверенному соединению.
+    deferred_adds: Vec<(i64, i64, Vec<u8>)>,
     /// Шифротексты групп, уже разобранные: копии, пришедшие пересылкой по другим
     /// путям, отбрасываются до расшифровки (OpenMLS не прощает повтора).
     seen: HashSet<[u8; 32]>,
@@ -1332,6 +1337,37 @@ impl Core {
             conversation_id,
             state,
         });
+        Ok(())
+    }
+
+    /// Закреп в группе едет остальным внутри MLS: `(автор, номер)` или откреп.
+    fn pin_in_group(
+        &mut self,
+        conv: &Conversation,
+        message_id: Option<i64>,
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<()> {
+        if !conv.kind.is_group() || !conv.is_secured() {
+            return Ok(());
+        }
+        let (to, id) = match message_id {
+            Some(mid) => {
+                let (own, author, id) = storage::reaction_target(&self.conn, mid)?
+                    .ok_or_else(|| Error::NotFound(format!("сообщение {mid}")))?;
+                (
+                    if own {
+                        self.mls.aid.clone()
+                    } else {
+                        author.unwrap_or_default()
+                    },
+                    id,
+                )
+            }
+            None => (Vec::new(), 0),
+        };
+        let group = GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default());
+        let wire = self.mls.encrypt(&group, &App::Pin { to, id })?;
+        self.forward(conv, &wire, None, emit);
         Ok(())
     }
 
@@ -2350,9 +2386,22 @@ impl Core {
                     emit(EventData::MessageUpdated(m));
                 }
             }
+            App::Pin { .. } if !group_chat => {
+                // В личном чате закреп локальный.
+            }
+            App::Pin { to, id } => {
+                // Закреп общий для группы: у всех такой же, какой поставил последний.
+                let mid = if to.is_empty() {
+                    None
+                } else {
+                    storage::message_id_of(&self.conn, conv.id, &to, id)?
+                };
+                let conv = storage::set_pinned(&self.conn, conv.id, mid)?;
+                emit(EventData::ConversationUpdated(conv));
+            }
             App::React { to, id, emoji } => {
                 // Реакция на наше сообщение (`to` — мы) или на чужое в группе.
-                if let Some(mid) = storage::reaction_message_id(&self.conn, conv.id, &to, id)?
+                if let Some(mid) = storage::message_id_of(&self.conn, conv.id, &to, id)?
                     && let Some(m) =
                         storage::set_reaction(&self.conn, mid, &from, emoji.as_deref())?
                 {
@@ -3463,6 +3512,8 @@ impl Core {
             self.flush(conv, emit)?;
             // Звонок, который ждал соединения, — теперь звонит.
             self.call_dialing(&conv.peer_aid.clone().expect("личный чат"), emit)?;
+            // Ждал добавления в группу — добавляем.
+            self.run_deferred_adds(Some(&conv.peer_aid.clone().expect("личный чат")), emit);
             // Дочитать вложения, оборванные прошлым соединением.
             self.pull_files(conv, conn_id, None)?;
             // Общие группы: коммиты и недоставленное — опоздавшему.
@@ -4011,6 +4062,7 @@ impl Core {
         name: String,
         group: Option<i64>,
         members: Vec<i64>,
+        emit: &mut impl FnMut(EventData),
     ) -> Result<()> {
         let mut list = Vec::new();
         for id in members {
@@ -4027,16 +4079,37 @@ impl Core {
                 continue;
             }
             let Some(conn_id) = self.conn_for(&aid) else {
-                return Err(Error::Invalid(format!(
-                    "«{}» не в сети: группа собирается из тех, кто в сети сейчас",
+                // В готовую группу можно добавить и офлайн‑участника — добавим,
+                // когда он появится (`run_deferred_adds`); новую группу так не собрать.
+                let Some(group) = group else {
+                    return Err(Error::Invalid(format!(
+                        "«{}» не в сети: группа собирается из тех, кто в сети сейчас",
+                        conv.title
+                    )));
+                };
+                if !self
+                    .deferred_adds
+                    .iter()
+                    .any(|(g, _, a)| *g == group && *a == aid)
+                {
+                    self.deferred_adds.push((group, id, aid.clone()));
+                }
+                emit(EventData::Notice(format!(
+                    "«{}» не в сети — добавим в группу, когда появится",
                     conv.title
                 )));
+                continue;
             };
             self.send(conn_id, Frame::GroupKeyPackageAsk)?;
             list.push((id, aid));
         }
         if list.is_empty() {
-            return Err(Error::Invalid("некого добавлять".into()));
+            // Все выбранные — офлайн: они в `deferred_adds`, больше делать нечего.
+            return if self.deferred_adds.is_empty() {
+                Err(Error::Invalid("некого добавлять".into()))
+            } else {
+                Ok(())
+            };
         }
         self.pending_group = Some(PendingGroup {
             name,
@@ -4135,7 +4208,37 @@ impl Core {
         let wire = self.mls.encrypt(&group, &App::Admins(admins))?;
         self.forward(&conv, &wire, None, emit);
         emit(EventData::ConversationUpdated(conv));
+        // Следующий офлайн‑участник, что уже в сети.
+        self.run_deferred_adds(None, emit);
         Ok(())
+    }
+
+    /// Офлайн‑участники, что уже в сети, — в очередь на добавление (по одному за раз:
+    /// `pending_group` один). `only` — после проверки конкретного соединения.
+    fn run_deferred_adds(&mut self, only: Option<&[u8]>, emit: &mut impl FnMut(EventData)) {
+        let mut i = 0;
+        while i < self.deferred_adds.len() {
+            let (group, dm, aid) = self.deferred_adds[i].clone();
+            let ready = only.is_none_or(|a| a == aid) && self.conn_for(&aid).is_some();
+            if !ready {
+                i += 1;
+                continue;
+            }
+            if self.pending_group.is_some() {
+                return;
+            }
+            self.deferred_adds.remove(i);
+            let name = storage::conversation(&self.conn, group)
+                .ok()
+                .flatten()
+                .map(|g| g.title)
+                .unwrap_or_default();
+            if let Err(e) = self.collect_key_packages(name, Some(group), vec![dm], emit) {
+                emit(EventData::Failed(format!(
+                    "Не удалось добавить в группу: {e}"
+                )));
+            }
+        }
     }
 
     /// Кадр участнику по его проверленному соединению (если оно есть).

@@ -61,6 +61,123 @@ struct Registry {
     /// Спул: адресат → накопленное.
     spool: HashMap<Aid, Vec<Spooled>>,
     next_item: u64,
+    /// Журнал спула на диске (`--spool-dir`): записи переживают перезапуск релея.
+    log: Option<SpoolLog>,
+}
+
+/// Запись спула на диске: `u32 LE длина ‖ postcard`.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SpoolRecord {
+    id: u64,
+    from: Aid,
+    to: Aid,
+    message: u64,
+    bytes: Vec<u8>,
+    /// Unix ms.
+    at: u64,
+}
+
+#[derive(Clone)]
+struct SpoolLog {
+    path: std::path::PathBuf,
+}
+
+impl SpoolLog {
+    /// Прочитать журнал (битый хвост отбрасывается) и поставить записи в спул.
+    fn load(path: std::path::PathBuf, r: &mut Registry) {
+        let Ok(mut bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let now_ms = unix_ms();
+        let mut n = 0;
+        while bytes.len() >= 4 {
+            let len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+            if len == 0 || bytes.len() < 4 + len {
+                break;
+            }
+            let Ok(rec) = postcard::from_bytes::<SpoolRecord>(&bytes[4..4 + len]) else {
+                break;
+            };
+            bytes.drain(..4 + len);
+            let age = Duration::from_millis(now_ms.saturating_sub(rec.at));
+            if age >= SPOOL_TTL {
+                continue;
+            }
+            r.next_item = r.next_item.max(rec.id + 1);
+            r.spool.entry(rec.to).or_default().push(Spooled {
+                id: rec.id,
+                from: rec.from,
+                message: rec.message,
+                bytes: rec.bytes,
+                at: std::time::Instant::now() - age,
+            });
+            n += 1;
+        }
+        if n > 0 {
+            eprintln!("nodus-relay: из журнала восстановлено записей спула: {n}");
+            SpoolLog { path }.rewrite(&r.spool);
+        }
+    }
+
+    /// Дописать запись.
+    fn append(&self, to: &Aid, s: &Spooled) {
+        let rec = SpoolRecord {
+            id: s.id,
+            from: s.from,
+            to: *to,
+            message: s.message,
+            bytes: s.bytes.clone(),
+            at: unix_ms().saturating_sub(s.at.elapsed().as_millis() as u64),
+        };
+        let Ok(mut body) = postcard::to_stdvec(&rec) else {
+            return;
+        };
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            && let Ok(len) = u32::try_from(body.len())
+        {
+            body.insert(0, len as u8);
+            body.insert(1, (len >> 8) as u8);
+            body.insert(2, (len >> 16) as u8);
+            body.insert(3, (len >> 24) as u8);
+            let _ = f.write_all(&body);
+        }
+    }
+
+    /// Переписать целиком (после раздачи или отбраковки протухших).
+    fn rewrite(&self, spool: &HashMap<Aid, Vec<Spooled>>) {
+        let mut out = Vec::new();
+        for (to, list) in spool {
+            for s in list {
+                let rec = SpoolRecord {
+                    id: s.id,
+                    from: s.from,
+                    message: s.message,
+                    bytes: s.bytes.clone(),
+                    to: *to,
+                    at: unix_ms().saturating_sub(s.at.elapsed().as_millis() as u64),
+                };
+                let Ok(body) = postcard::to_stdvec(&rec) else {
+                    continue;
+                };
+                out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+                out.extend_from_slice(&body);
+            }
+        }
+        let tmp = self.path.with_extension("tmp");
+        if std::fs::write(&tmp, &out).is_ok() {
+            let _ = std::fs::rename(&tmp, &self.path);
+        }
+    }
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 impl Registry {
@@ -176,7 +293,22 @@ fn read(
 
 /// Слушать входящие подключения (поток на каждого). Остановка — [`Relay::stop`].
 pub fn serve(listener: TcpListener) -> std::io::Result<Relay> {
-    let reg = Arc::new(Mutex::new(Registry::default()));
+    serve_with_spool(listener, None)
+}
+
+/// Как [`serve`], но спул лежит в каталоге `dir` и переживает перезапуск релея.
+pub fn serve_with_spool(
+    listener: TcpListener,
+    dir: Option<std::path::PathBuf>,
+) -> std::io::Result<Relay> {
+    let mut registry = Registry::default();
+    if let Some(dir) = dir {
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("spool.bin");
+        SpoolLog::load(path.clone(), &mut registry);
+        registry.log = Some(SpoolLog { path });
+    }
+    let reg = Arc::new(Mutex::new(registry));
     let (next_pipe, next_gen) = (Arc::new(AtomicU64::new(1)), Arc::new(AtomicU64::new(1)));
     let stop = Arc::new(AtomicBool::new(false));
     listener.set_nonblocking(true)?;
@@ -352,6 +484,7 @@ fn session(
                     Some(t) if bytes.len() <= nodus_protocol::RELAY_CHUNK => {
                         let mut r = reg.lock().unwrap();
                         let next_item = r.next_item;
+                        let log = r.log.clone();
                         let list = r.spool.entry(t).or_default();
                         list.retain(|s| s.at.elapsed() < SPOOL_TTL);
                         let bytes_total: usize = list.iter().map(|s| s.bytes.len()).sum();
@@ -368,6 +501,9 @@ fn session(
                                 bytes,
                                 at: std::time::Instant::now(),
                             });
+                            if let Some(log) = &log {
+                                log.append(&t, list.last().expect("только что добавили"));
+                            }
                             true
                         } else {
                             false
@@ -398,6 +534,10 @@ fn session(
                                 true
                             }
                         });
+                        let log = r.log.clone();
+                        if let Some(log) = &log {
+                            log.rewrite(&r.spool);
+                        }
                     }
                     delivered
                         .into_iter()

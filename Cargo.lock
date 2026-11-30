@@ -3720,6 +3720,7 @@ dependencies = [
  "nodus-protocol",
  "postcard",
  "prost",
+ "serde",
 ]
 
 [[package]]

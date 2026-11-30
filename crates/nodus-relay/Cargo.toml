@@ -10,6 +10,7 @@ description = "Релей Nodus: маршрутизация каналов ме�
 nodus-protocol = { path = "../nodus-protocol" }
 prost = "0.14.6"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
+serde = { version = "1", features = ["derive"] }
 getrandom = "0.4"
 
 [dev-dependencies]

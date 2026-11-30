@@ -3437,3 +3437,160 @@ fn reactions_travel_inside_mls_and_toggle() {
     };
     assert!(m.reactions[0].mine);
 }
+
+/// Офлайн‑участника можно добавить в готовую группу: добавление ждёт его
+/// появления (`deferred_adds`), Welcome уходит, как только соединение проверено.
+#[test]
+fn group_adds_offline_member_when_they_come_online() {
+    let dir = fresh_dir("group-deferred");
+    let (a, b, c) = (
+        open_in(&dir, "a.db", 1),
+        open_in(&dir, "b.db", 2),
+        open_in(&dir, "c.db", 3),
+    );
+    let (mut ea, mut eb, mut ec) = (a.subscribe(), b.subscribe(), c.subscribe());
+    for (e, name) in [(&a, "Алиса"), (&b, "Боб"), (&c, "Кэрол")] {
+        e.call_blocking(Command::SetSetting {
+            key: "profile.name".into(),
+            value: name.into(),
+        })
+        .unwrap();
+    }
+    let (addr_b, addr_c) = (listening(&b), listening(&c));
+    let _ = listening(&a);
+    a.call_blocking(Command::Connect { target: addr_b })
+        .unwrap();
+    a.call_blocking(Command::Connect { target: addr_c })
+        .unwrap();
+    let (_cb, cc) = (dm_secured(&mut eb), dm_secured(&mut ec));
+    // Чаты Алисы с Бобом и Кэрол — их id в её базе (в чужих базах id другие).
+    let mut mine = Vec::new();
+    wait_until(&mut ea, |d| {
+        if let EventData::ConversationUpdated(c) = d
+            && c.is_secured()
+            && !mine.iter().any(|x: &Conversation| x.id == c.id)
+        {
+            mine.push(c.clone());
+        }
+        mine.len() == 2
+    });
+    let mine = |who: &str| mine.iter().find(|c| c.title == who).unwrap().id;
+    let (mut bob_up, mut carol_up) = (false, false);
+    wait_until(&mut ea, |d| {
+        bob_up |= online(d, mine("Боб"), true);
+        carol_up |= online(d, mine("Кэрол"), true);
+        bob_up && carol_up
+    });
+    // Группа из двух; Кэрол уходит (перезапуск) и offline.
+    a.call_blocking(Command::CreateGroup {
+        name: "Дуэт".into(),
+        members: vec![mine("Боб")],
+    })
+    .unwrap();
+    let ga = group_chat(&mut ea, "Дуэт");
+    drop(c);
+    drop(ec);
+    wait_until(&mut ea, |d| online(d, mine("Кэрол"), false));
+    // Добавляем Кэрол, которой нет в сети: не ошибка, а «добавим, когда появится».
+    a.call_blocking(Command::GroupAdd {
+        conversation_id: ga.id,
+        members: vec![mine("Кэрол")],
+    })
+    .unwrap();
+    let notice = wait_until(&mut ea, |d| matches!(d, EventData::Notice(_)));
+    assert!(
+        matches!(&notice, EventData::Notice(s) if s.contains("Кэрол") && s.contains("не в сети")),
+        "{notice:?}"
+    );
+    assert_eq!(members(&a, ga.id).len(), 2, "пока двое");
+    // Кэрол возвращается и дозванивается Алисе — Welcome уходит сам.
+    let c = open_in(&dir, "c.db", 3);
+    let mut ec = c.subscribe();
+    let _ = listening(&c);
+    c.call_blocking(Command::Reconnect {
+        conversation_id: cc.id,
+    })
+    .unwrap();
+    wait_until(&mut ea, |d| online(d, mine("Кэрол"), true));
+    group_chat(&mut ec, "Дуэт");
+    let mut names: Vec<String> = members(&a, ga.id)
+        .iter()
+        .map(|n| n.replace(" (вы)", ""))
+        .collect();
+    names.sort();
+    assert_eq!(names, ["Алиса", "Боб", "Кэрол"], "состав у Алисы");
+    let Reply::Conversations(list) = c.call_blocking(Command::ListConversations).unwrap() else {
+        unreachable!()
+    };
+    let gc = list
+        .iter()
+        .find(|c| c.title == "Дуэт")
+        .expect("группа у Кэрол");
+    assert_eq!(members(&c, gc.id).len(), 3, "состав у Кэрол");
+}
+
+/// Личный чат, рукопожатие которого завершено (первый в потоке).
+fn dm_secured(rx: &mut Rx) -> Conversation {
+    wait_until(
+        rx,
+        |d| matches!(d, EventData::ConversationUpdated(c) if c.is_secured() && !c.kind.is_group()),
+    )
+    .into_conversation()
+}
+
+/// Закреп в группе общий: поставил один — у остальных тот же MessageID своего ряда.
+#[test]
+fn group_pin_is_shared_inside_mls() {
+    let dir = fresh_dir("group-pin");
+    let (a, b) = (open_in(&dir, "a.db", 1), open_in(&dir, "b.db", 2));
+    let (mut ea, mut eb) = (a.subscribe(), b.subscribe());
+    names(&a, &b);
+    let addr_b = listening(&b);
+    let _ = listening(&a);
+    a.call_blocking(Command::Connect { target: addr_b })
+        .unwrap();
+    let _cb = dm_secured(&mut eb);
+    let ca = dm_secured(&mut ea);
+    wait_until(&mut ea, |d| online(d, ca.id, true));
+    wait_until(&mut eb, |d| online(d, _cb.id, true));
+    a.call_blocking(Command::CreateGroup {
+        name: "Дуэт".into(),
+        members: vec![ca.id],
+    })
+    .unwrap();
+    let (ga, gb) = (group_chat(&mut ea, "Дуэт"), group_chat(&mut eb, "Дуэт"));
+    let sent = send(&a, ga.id, "закрепите меня");
+    let got = wait_until(
+        &mut eb,
+        |d| matches!(d, EventData::MessageAdded(m) if m.text == "закрепите меня"),
+    );
+    let EventData::MessageAdded(got) = got else {
+        unreachable!()
+    };
+    a.call_blocking(Command::SetPinned {
+        conversation_id: ga.id,
+        message_id: Some(sent.id),
+    })
+    .unwrap();
+    let updated = wait_until(
+        &mut eb,
+        |d| matches!(d, EventData::ConversationUpdated(c) if c.id == gb.id && c.pinned_message_id.is_some()),
+    );
+    assert!(
+        matches!(&updated, EventData::ConversationUpdated(c) if c.pinned_message_id == Some(got.id)),
+        "{updated:?}"
+    );
+    // Откреп — тоже у всех.
+    a.call_blocking(Command::SetPinned {
+        conversation_id: ga.id,
+        message_id: None,
+    })
+    .unwrap();
+    assert!(matches!(
+        wait_until(
+            &mut eb,
+            |d| matches!(d, EventData::ConversationUpdated(c) if c.id == gb.id && c.pinned_message_id.is_none())
+        ),
+        EventData::ConversationUpdated(_)
+    ));
+}
