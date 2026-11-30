@@ -815,9 +815,23 @@ fn viewer_overlay<'a>(app: &'a App) -> El<'a> {
     } else {
         v.caption.clone()
     };
+    let zoom = app.viewer_zoom;
+    let zoom_button = |label: &'static str, msg: Message| {
+        button(text(label).size(13.0).color(p.window_bold_fg))
+            .padding([4.0, 8.0])
+            .style(theme::flat_button(p))
+            .on_press(msg)
+    };
     let bar: El<'a> = row![
         text(caption).size(14.0).color(Color::WHITE),
         space::horizontal(),
+        // Увеличение (M5): «+»/«−», «Вписать» — как было; увеличенное листается.
+        zoom_button("−", Message::ViewerZoom(1.0 / 1.25)),
+        text(format!("{}%", (zoom * 100.0).round() as i32))
+            .size(13.0)
+            .color(Color::WHITE),
+        zoom_button("+", Message::ViewerZoom(1.25)),
+        zoom_button("Вписать", Message::ViewerFit),
         button(text("Сохранить как…").size(13.0).color(p.window_bold_fg))
             .padding([4.0, 10.0])
             .style(theme::flat_button(p))
@@ -826,17 +840,35 @@ fn viewer_overlay<'a>(app: &'a App) -> El<'a> {
     .spacing(8.0)
     .align_y(Alignment::Center)
     .into();
-    let content: El<'a> = column![
-        image(v.handle.clone())
-            .content_fit(ContentFit::Contain)
+    // Картинка вписывается в окно и умножается на масштаб; увеличенная — в прокрутке.
+    let (iw, ih) = match &v.handle {
+        iced::widget::image::Handle::Rgba { width, height, .. } => (*width as f32, *height as f32),
+        _ => (1.0, 1.0),
+    };
+    let fit = ((app.width - 32.0) / iw).min((app.height - 90.0) / ih);
+    let (w, h) = (iw * fit * zoom, ih * fit * zoom);
+    let picture = image(v.handle.clone())
+        .content_fit(ContentFit::None)
+        .width(Length::Fixed(w))
+        .height(Length::Fixed(h));
+    let stage: El<'a> = if zoom > 1.0 {
+        scrollable(container(picture).padding(8.0))
             .width(Length::Fill)
-            .height(Length::Fill),
-        bar,
-    ]
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .padding(16.0)
-    .into();
+            .height(Length::Fill)
+            .into()
+    } else {
+        container(picture)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Vertical::Center)
+            .into()
+    };
+    let content: El<'a> = column![stage, bar]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(16.0)
+        .into();
     let back: El<'a> = container(space::Space::new().width(Length::Fill).height(Length::Fill))
         .style(|_: &iced::Theme| container::Style {
             background: Some(Background::Color(Color {
@@ -1724,6 +1756,53 @@ fn message_list<'a>(app: &'a App) -> El<'a> {
                 .padding(pad(40.0, 24.0, 0.0, 24.0)),
         );
     }
+    // Альбом (M5): подряд идущие картинки без подписи от одного отправителя
+    // (до десяти, разница не больше 5 минут) — одной сеткой.
+    let albumable = |m: &Msg| {
+        !m.service
+            && m.text.trim().is_empty()
+            && m.attachment
+                .as_ref()
+                .is_some_and(|a| a.kind == FileKind::Image)
+            && app
+                .thumbs
+                .get(&m.id)
+                .is_some_and(|t| matches!(t, Thumb::Image(_)))
+    };
+    let mut albums: std::collections::HashMap<i64, (usize, Vec<(i64, ThumbKey)>)> =
+        std::collections::HashMap::new();
+    let mut i = 0;
+    while i < msgs.len() {
+        if !albumable(&msgs[i]) {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < msgs.len()
+            && j - i < 10
+            && albumable(&msgs[j])
+            && msgs[j].out() == msgs[i].out()
+            && msgs[j].sender == msgs[i].sender
+            && msgs[j].at - msgs[j - 1].at < 5 * 60_000
+        {
+            j += 1;
+        }
+        if j - i >= 2 {
+            let items: Vec<(i64, ThumbKey)> = msgs[i..j]
+                .iter()
+                .filter_map(|m| {
+                    app.thumbs.get(&m.id).and_then(|t| match t {
+                        Thumb::Image(h) => Some((m.id, ThumbKey(h.clone()))),
+                        _ => None,
+                    })
+                })
+                .collect();
+            for (k, m) in msgs[i..j].iter().enumerate() {
+                albums.insert(m.id, (k, items.clone()));
+            }
+        }
+        i = j;
+    }
     for (i, m) in msgs.iter().enumerate() {
         let prev = i.checked_sub(1).and_then(|i| msgs.get(i));
         let next = msgs.get(i + 1);
@@ -1752,6 +1831,7 @@ fn message_list<'a>(app: &'a App) -> El<'a> {
                     Thumb::Image(handle) => Some(ThumbKey(handle.clone())),
                     _ => None,
                 }),
+                album: albums.get(&m.id).cloned(),
                 reply: m
                     .reply_to
                     .and_then(|id| msgs.iter().rev().find(|x| x.id == id))
@@ -1799,6 +1879,8 @@ struct RowKey {
     reply: Option<(String, String)>,
     /// Миниатюра картинки-вложения, когда готова.
     thumb: Option<ThumbKey>,
+    /// Альбом: номер сообщения в нём и все картинки (`(id, миниатюра)`).
+    album: Option<(usize, Vec<(i64, ThumbKey)>)>,
 }
 
 /// Миниатюра для ключа строки: меняется — строка перерисовывается.
@@ -1815,6 +1897,10 @@ fn message_row(row: &RowKey) -> El<'static> {
     let m = row.m.clone();
     let p = if row.night { theme::NIGHT } else { theme::DAY };
     let sender_key = demo::stable_hash(&m.sender);
+    // Остальные картинки альбома рисует его первая строка — тут пусто.
+    if row.album.as_ref().is_some_and(|(k, _)| *k > 0) {
+        return space::Space::new().width(Length::Fill).height(0.0).into();
+    }
 
     let mut bubble_col = column![].spacing(2.0);
     if !m.out() && row.group && row.first {
@@ -1825,15 +1911,18 @@ fn message_row(row: &RowKey) -> El<'static> {
                 .color(p.avatar_color(sender_key)),
         );
     }
-    bubble_col = bubble_col.push(bubble(
-        &m,
-        p,
-        row.first,
-        row.last,
-        row.highlight,
-        row.reply.clone(),
-        row.thumb.as_ref().map(|t| t.0.clone()),
-    ));
+    bubble_col = bubble_col.push(match &row.album {
+        Some((_, items)) => album_bubble(&m, items, row.highlight, p),
+        None => bubble(
+            &m,
+            p,
+            row.first,
+            row.last,
+            row.highlight,
+            row.reply.clone(),
+            row.thumb.as_ref().map(|t| t.0.clone()),
+        ),
+    });
 
     let mut line = row![]
         .width(Length::Fill)
@@ -1973,6 +2062,56 @@ fn bubble(
     );
     container(content)
         .padding([8.0, 11.0])
+        .max_width(460.0)
+        .style(move |_| theme::bubble(background, shadow, border))
+        .into()
+}
+
+/// Альбом: сетка картинок по две в ряд (клик — просмотрщик), часы первой.
+fn album_bubble(m: &Msg, items: &[(i64, ThumbKey)], highlight: bool, p: Palette) -> El<'static> {
+    const CELL: f32 = 200.0;
+    let mut lines: Vec<Vec<El<'static>>> = vec![Vec::new()];
+    for (id, thumb) in items {
+        if lines.last().expect("есть ряд").len() == 2 {
+            lines.push(Vec::new());
+        }
+        lines.last_mut().expect("есть ряд").push(
+            button(
+                image(thumb.0.clone())
+                    .content_fit(ContentFit::Cover)
+                    .width(Length::Fixed(CELL))
+                    .height(Length::Fixed(CELL)),
+            )
+            .padding(0.0)
+            .style(theme::flat_button(p))
+            .on_press(Message::FileOpen(*id))
+            .into(),
+        );
+    }
+    let mut grid = column![].spacing(3.0).max_width(CELL * 2.0 + 3.0);
+    for line in lines {
+        grid = grid.push(row(line).spacing(3.0));
+    }
+    let date_color = if m.out() {
+        p.msg_out_date
+    } else {
+        p.msg_in_date
+    };
+    let content = column![grid, time_block(m, date_color, p)]
+        .spacing(4.0)
+        .align_x(Alignment::End);
+    let (background, shadow) = if m.out() {
+        (p.msg_out_bg, p.msg_out_shadow)
+    } else {
+        (p.msg_in_bg, p.msg_in_shadow)
+    };
+    let mut border = Border::default().rounded(12.0);
+    if highlight {
+        border.color = p.accent;
+        border.width = 1.0;
+    }
+    container(content)
+        .padding(pad(6.0, 6.0, 8.0, 6.0))
         .max_width(460.0)
         .style(move |_| theme::bubble(background, shadow, border))
         .into()

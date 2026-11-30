@@ -86,6 +86,10 @@ pub enum Message {
     FileOpen(i64),
     FileOpened(i64, Opened),
     ViewerClose,
+    /// Увеличить/уменьшить картинку в просмотрщике (множитель).
+    ViewerZoom(f32),
+    /// Вернуть «вписать в окно».
+    ViewerFit,
     /// Вложение не скачалось — начать заново.
     FileRetry(i64),
     /// «×» у полосы ответа или правки, а также Esc.
@@ -384,8 +388,8 @@ pub struct App {
     pub requests_open: bool,
     /// Миниатюры картинок-вложений по номеру сообщения.
     pub thumbs: HashMap<i64, Thumb>,
-    /// Файл для `--attach` с `--wait-chat`: уйдёт первому подключившемуся.
-    attach_later: Option<PathBuf>,
+    /// Файлы `--attach` с `--wait-chat`: уйдут первому подключившемуся.
+    attach_later: Vec<PathBuf>,
     pub settings: Option<Settings>,
     /// Открытая «Информация о контакте».
     pub contact: Option<nodus_core::ContactInfo>,
@@ -407,6 +411,8 @@ pub struct App {
     shot: Option<Shot>,
     /// Просмотрщик картинки поверх окна.
     pub viewer: Option<Viewer>,
+    /// Масштаб просмотрщика (1.0 — вписать в окно).
+    pub viewer_zoom: f32,
     pub group_dialog: Option<GroupDialog>,
     /// Открытый список участников (чат группы).
     pub group_info: Option<i64>,
@@ -461,7 +467,7 @@ struct Args {
     /// Открыть список «Переслать…» для сообщения с этим id (для снимка).
     forward: Option<i64>,
     /// Отправить файл в открытый чат сразу после запуска (проверка без диалога).
-    pub attach: Option<PathBuf>,
+    pub attach: Vec<PathBuf>,
     /// Открыть окно настроек (для снимка).
     settings: bool,
     /// Снимок: открыть окно «Новая группа».
@@ -509,7 +515,7 @@ fn parse_args() -> Args {
             "--menu" => args.menu = value().and_then(|v| v.parse().ok()),
             "--reply" => args.reply = value().and_then(|v| v.parse().ok()),
             "--forward" => args.forward = value().and_then(|v| v.parse().ok()),
-            "--attach" => args.attach = value().map(PathBuf::from),
+            "--attach" => args.attach.push(PathBuf::from(value().unwrap_or_default())),
             "--query" => args.query = value(),
             "--find" => args.find = value(),
             "--size" => {
@@ -576,6 +582,7 @@ impl App {
             qr: None,
             forward: None,
             viewer: None,
+            viewer_zoom: 1.0,
             group_dialog: args.group.then(GroupDialog::default),
             group_info: None,
             members: Default::default(),
@@ -583,7 +590,11 @@ impl App {
             typed_at: None,
             requests_open: true,
             thumbs: HashMap::new(),
-            attach_later: args.attach.clone().filter(|_| args.wait_chat),
+            attach_later: if args.wait_chat {
+                args.attach.clone()
+            } else {
+                Vec::new()
+            },
             invite: None,
             dialog: args.dialog.then(|| Dialog {
                 target: String::new(),
@@ -1539,16 +1550,17 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                     app.selected = i;
                     app.show_chat = true;
                 }
-                // `--attach` с `--wait-chat`: файл уходит первому подключившемуся.
+                // `--attach` с `--wait-chat`: файлы уходят первому подключившемуся.
                 if online
-                    && let Some(path) = app.attach_later.take()
+                    && !app.attach_later.is_empty()
                     && let Some(i) = app
                         .chats
                         .iter()
                         .position(|c| c.id == conversation_id && c.core && !c.blocked)
                 {
                     app.selected = i;
-                    return app.attach(path);
+                    let paths = std::mem::take(&mut app.attach_later);
+                    return Task::batch(paths.into_iter().map(|path| app.attach(path)));
                 }
             }
             EventData::Failed(text) | EventData::Notice(text) => app.banner = Some(text),
@@ -1906,9 +1918,21 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             };
             return Task::future(open_attachment(app.engine.clone(), m));
         }
-        Message::ViewerClose => app.viewer = None,
+        Message::ViewerClose => {
+            app.viewer = None;
+            app.viewer_zoom = 1.0;
+        }
+        Message::ViewerZoom(k) => {
+            if app.viewer.is_some() {
+                app.viewer_zoom = (app.viewer_zoom * k).clamp(0.2, 8.0);
+            }
+        }
+        Message::ViewerFit => app.viewer_zoom = 1.0,
         Message::FileOpened(_, Opened::System) => {}
-        Message::FileOpened(_, Opened::Viewer(viewer)) => app.viewer = Some(viewer),
+        Message::FileOpened(_, Opened::Viewer(viewer)) => {
+            app.viewer = Some(viewer);
+            app.viewer_zoom = 1.0;
+        }
         Message::FileOpened(_, Opened::Failed(error)) => {
             app.banner = Some(format!("Не удалось открыть: {error}"));
         }
@@ -2327,12 +2351,14 @@ fn main() -> iced::Result {
     iced::application(
         move || {
             let mut app = App::new(&args, engine.clone());
-            // `--attach=<файл>`: вложение в открытый чат сразу (проверка без диалога).
-            let attach = args
-                .attach
-                .clone()
-                .filter(|_| !args.wait_chat)
-                .map_or(Task::none(), |path| app.attach(path));
+            // `--attach=<файл>` (можно несколько — альбом): в открытый чат сразу.
+            let attach = Task::batch(
+                args.attach
+                    .clone()
+                    .into_iter()
+                    .filter(|_| !args.wait_chat)
+                    .map(|path| app.attach(path)),
+            );
             // `--forward=<id>`: список «Переслать…» для снимка.
             if let Some(id) = args.forward
                 && let Some(m) = app.chats[app.selected].messages.iter().find(|m| m.id == id)
