@@ -3598,6 +3598,7 @@ dependencies = [
  "image",
  "keyring",
  "nodus-protocol",
+ "nodus-relay",
  "openmls",
  "openmls_basic_credential",
  "openmls_rust_crypto",
@@ -3620,6 +3621,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "ed25519-dalek",
+ "postcard",
  "prost",
  "prost-build",
  "protoc-bin-vendored",
@@ -3627,6 +3629,17 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nodus-relay"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "nodus-protocol",
+ "postcard",
+ "prost",
 ]
 
 [[package]]

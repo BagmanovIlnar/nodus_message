@@ -14,6 +14,8 @@ pub const DEVICE_REVOCATION_DOMAIN: &[u8] = b"NODUS-DEVICE-REVOCATION-v1\0";
 pub const HELLO_DOMAIN: &[u8] = b"NODUS-HELLO-v1\0";
 /// Решение внесено в NWP §0: вызов связывает оба Hello через хеши их preimage.
 pub const CHALLENGE_DOMAIN: &[u8] = b"NODUS-CHALLENGE-v1\0";
+/// Доказательство свежести регистрации у релея (ADR‑029): вызов релея — его nonce.
+pub const RELAY_DOMAIN: &[u8] = b"NODUS-RELAY-v1\0";
 const AID_DOMAIN: &[u8] = b"NODUS-AID-v1";
 
 /// Идентификатор аккаунта: `SHA256("NODUS-AID-v1" ‖ открытый корневой ключ)` (baseline §3).
@@ -140,6 +142,14 @@ pub fn device_revocation(r: &DeviceRevocation) -> Result<Vec<u8>, PreimageError>
         .fixed("serial", &r.serial, 16)?
         .uint("revoked_at_s", r.revoked_at_s, 8)?
         .uint("reason_code", r.reason_code.into(), 2)?
+        .finish())
+}
+
+/// `NODUS-RELAY-v1\0 || nonce_32 || SHA256(preimage Hello)`.
+pub fn relay_proof(h: &Hello, nonce: &[u8; 32]) -> Result<Vec<u8>, PreimageError> {
+    Ok(Preimage::new(RELAY_DOMAIN)
+        .fixed("nonce", nonce, 32)?
+        .fixed("hello", &Sha256::digest(hello(h)?), 32)?
         .finish())
 }
 

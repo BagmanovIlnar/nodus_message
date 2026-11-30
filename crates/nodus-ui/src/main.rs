@@ -136,6 +136,9 @@ pub enum Message {
     OpenSettings,
     SettingsClose,
     SettingsName(String),
+    SettingsRelay(String),
+    /// Адрес релея сохраняется по Enter: подключаться на каждую букву нельзя.
+    SettingsRelaySave,
     SettingsCopy(String),
     /// Правый клик по чату в списке: закрепить, без звука, удалить.
     ChatMenu(i64),
@@ -227,6 +230,8 @@ fn check_address(address: &str) -> Result<String, String> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub name: String,
+    /// Адрес релея (ADR‑029), «адрес:порт»; пусто — выключен.
+    pub relay: String,
     /// Приходит из ядра ответом на `GetIdentity`.
     pub identity: Option<nodus_core::IdentityInfo>,
 }
@@ -386,6 +391,10 @@ pub struct App {
     pub chat_menu: Option<Menu>,
     /// Наш адрес «localhost:порт».
     pub my_address: String,
+    /// Релей: подключён ли и адрес (`None` — не задан).
+    pub relay: Option<(bool, String)>,
+    /// `--connect` при заданном `--relay`: ждёт регистрации у релея, чтобы звонок пошёл через него.
+    pub connect_after_relay: Option<String>,
     /// Наша ссылка приглашения (приходит после `StartListening`).
     pub invite: Option<String>,
     /// Своё имя (`--name` или настройка) — в заголовке окна.
@@ -462,6 +471,8 @@ struct Args {
     wait_chat: bool,
     /// Подключиться к адресу сразу после запуска (проверка без кликов).
     connect: Option<String>,
+    /// Адрес релея сразу после запуска (проверка без кликов).
+    relay: Option<String>,
 }
 
 fn parse_args() -> Args {
@@ -490,6 +501,7 @@ fn parse_args() -> Args {
             "--contact" => args.contact = true,
             "--wait-chat" => args.wait_chat = true,
             "--connect" => args.connect = value(),
+            "--relay" => args.relay = value(),
             "--chat" => args.chat = value().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--shot" => args.shot = value().map(PathBuf::from),
             "--seed" => args.seed = true,
@@ -579,10 +591,13 @@ impl App {
             }),
             settings: args.settings.then(|| Settings {
                 name: String::new(),
+                relay: String::new(),
                 identity: None,
             }),
             chat_menu: None,
             my_address: String::new(),
+            relay: None,
+            connect_after_relay: args.relay.as_ref().and(args.connect.as_ref()).cloned(),
             who: String::new(),
             banner: None,
             open_new: args.connect.is_some(),
@@ -1404,6 +1419,11 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 {
                     d.name = app.who.clone();
                 }
+                if let Some(addr) = s.get("relay.address").filter(|a| !a.trim().is_empty())
+                    && app.relay.as_ref().is_none_or(|(_, a)| a != addr)
+                {
+                    app.relay = Some((app.relay.as_ref().is_some_and(|(c, _)| *c), addr.clone()));
+                }
             }
             Reply::Listening(address) => {
                 trace(format!("мой адрес {address}"));
@@ -1529,6 +1549,14 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 }
             }
             EventData::Failed(text) | EventData::Notice(text) => app.banner = Some(text),
+            EventData::Relay { connected, address } => {
+                trace(format!("релей: {connected} {address}"));
+                app.relay = (!address.is_empty()).then_some((connected, address));
+                // Отложенный `--connect`: у релея — через него, не вышло — напрямую.
+                if let Some(target) = app.connect_after_relay.take() {
+                    return call(&app.engine, Command::Connect { target });
+                }
+            }
         },
         Message::Todo => {}
         Message::NewChat => {
@@ -1662,6 +1690,10 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             if app.settings.take().is_none() {
                 app.settings = Some(Settings {
                     name: app.who.clone(),
+                    relay: app
+                        .relay
+                        .as_ref()
+                        .map_or_else(String::new, |(_, a)| a.clone()),
                     identity: None,
                 });
                 return call(&app.engine, Command::GetIdentity);
@@ -1680,6 +1712,27 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 Command::SetSetting {
                     key: "profile.name".into(),
                     value: name,
+                },
+            );
+        }
+        Message::SettingsRelay(addr) => {
+            if let Some(s) = app.settings.as_mut() {
+                s.relay = addr;
+            }
+        }
+        Message::SettingsRelaySave => {
+            let addr = app
+                .settings
+                .as_ref()
+                .map_or_else(String::new, |s| s.relay.trim().to_owned());
+            if let Some(s) = app.settings.as_mut() {
+                s.relay = addr.clone();
+            }
+            return call(
+                &app.engine,
+                Command::SetSetting {
+                    key: "relay.address".into(),
+                    value: addr,
                 },
             );
         }
@@ -2285,14 +2338,27 @@ fn main() -> iced::Result {
                     } else {
                         Task::none()
                     },
-                    args.connect.as_ref().map_or_else(Task::none, |target| {
+                    args.relay.as_ref().map_or_else(Task::none, |addr| {
                         call(
                             engine,
-                            Command::Connect {
-                                target: target.clone(),
+                            Command::SetSetting {
+                                key: "relay.address".into(),
+                                value: addr.clone(),
                             },
                         )
                     }),
+                    if args.relay.is_some() && args.connect.is_some() {
+                        Task::none()
+                    } else {
+                        args.connect.as_ref().map_or_else(Task::none, |target| {
+                            call(
+                                engine,
+                                Command::Connect {
+                                    target: target.clone(),
+                                },
+                            )
+                        })
+                    },
                     call(
                         engine,
                         Command::LoadMessages {

@@ -404,6 +404,18 @@ fn qr_row<'a>(app: &'a App, p: Palette) -> El<'a> {
 
 /// Настройки поверх всего: имя, тема, свой ID, отпечаток, устройство и
 /// приглашение.
+/// Состояние релея словами.
+fn relay_status(app: &App) -> String {
+    match app.relay.as_ref().map(|(c, a)| (*c, a.as_str())) {
+        None => "не задан — собеседники из другой сети не дозвонятся; Enter — сохранить".into(),
+        Some((true, a)) => format!("подключён: {a}"),
+        Some((false, "")) => "выключен".into(),
+        Some((false, a)) => {
+            format!("не подключён ({a}) — переподключаемся сами; Enter — сохранить")
+        }
+    }
+}
+
 fn settings_overlay<'a>(app: &'a App) -> El<'a> {
     let p = app.palette();
     let s = app.settings.as_ref().expect("настройки открыты");
@@ -442,6 +454,14 @@ fn settings_overlay<'a>(app: &'a App) -> El<'a> {
             ]
             .spacing(6.0),
             space::vertical().height(12.0),
+            sheet_label("Релей — для связи не из одной сети (адрес:порт)", p),
+            text_input("203.0.113.7:7100", &s.relay)
+                .on_input(Message::SettingsRelay)
+                .on_submit(Message::SettingsRelaySave)
+                .size(13.0)
+                .padding(pad(8.0, 10.0, 8.0, 10.0))
+                .style(move |_, status| field_style(p)(status)),
+            text(relay_status(app)).size(12.0).color(p.window_fg),
             sheet_label("Ваш ID — как вас найти", p),
             copy_row(
                 p,

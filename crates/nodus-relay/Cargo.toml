@@ -1,0 +1,16 @@
+[package]
+name = "nodus-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Релей Nodus: маршрутизация каналов между AID по подписанной регистрации (ADR‑029); содержимое каналов не видит"
+
+[dependencies]
+nodus-protocol = { path = "../nodus-protocol" }
+prost = "0.14.6"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+getrandom = "0.4"
+
+[dev-dependencies]
+ed25519-dalek = "2"

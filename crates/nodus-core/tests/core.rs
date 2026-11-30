@@ -2427,3 +2427,102 @@ fn groups_work_over_direct_connections() {
     send(&a, ga.id, "только для своих");
     wait_until(&mut ec, |d| incoming(d, gc.id, "Алиса", "только для своих"));
 }
+
+/// Релей (ADR‑029): Боб «за NAT» — адрес в приглашении мёртвый (127.0.0.1:1),
+/// слушателя у него нет. Знакомство и доставка идут через релей; пока Боба у
+/// релея нет, Алиса видит отказ и сообщение ждёт; Боб появляется — канал
+/// открывается сам, рукопожатие и квитанция проходят; Боб ушёл — «не в сети».
+#[test]
+fn relay_carries_chat_when_direct_address_is_dead() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = nodus_relay::serve(listener).unwrap();
+    let relay_addr = relay.local_addr().unwrap().to_string();
+    let dir = fresh_dir("relay");
+    let (a, b) = (open_in(&dir, "a.db", 1), open_in(&dir, "b.db", 2));
+    let mut ea = a.subscribe();
+    let eb = b.subscribe();
+    for (e, name) in [(&a, "Алиса"), (&b, "Боб")] {
+        e.call_blocking(Command::SetSetting {
+            key: "profile.name".into(),
+            value: name.into(),
+        })
+        .unwrap();
+    }
+    // Приглашение Боба с мёртвым адресом: сам Боб слушает, но ссылка ведёт в никуда.
+    let (_, mut invite) = invite(&b);
+    invite.addresses[0] = "127.0.0.1:1".into();
+    let url = nodus_protocol::invite_url(&invite).unwrap();
+    let bob_aid = nodus_protocol::verify_invite(&invite).unwrap();
+    drop(b);
+    drop(eb);
+    // Алиса у релея; Боба там нет — знакомство не выходит, но контакт и очередь на месте.
+    a.call_blocking(Command::SetSetting {
+        key: "relay.address".into(),
+        value: relay_addr.clone(),
+    })
+    .unwrap();
+    assert!(matches!(
+        wait_until(&mut ea, |d| matches!(d, EventData::Relay { connected: true, .. })),
+        EventData::Relay { connected: true, address } if address == relay_addr
+    ));
+    a.call_blocking(Command::Connect { target: url }).unwrap();
+    wait_until(
+        &mut ea,
+        |d| matches!(d, EventData::Failed(f) if f.contains("127.0.0.1:1") || f.contains("не в сети")),
+    );
+    let conv_a = a.call_blocking(Command::ListConversations).unwrap();
+    let Reply::Conversations(list) = conv_a else {
+        unreachable!()
+    };
+    let conv_a = list
+        .iter()
+        .find(|c| c.peer_aid.as_deref() == Some(bob_aid.as_slice()))
+        .expect("чат Боба")
+        .clone();
+    let sent = send(&a, conv_a.id, "привет через релей");
+    // Боб появляется у релея: Алиса сама открывает ему канал — очередь уходит.
+    let b = open_in(&dir, "b.db", 2);
+    let mut eb = b.subscribe();
+    b.call_blocking(Command::SetSetting {
+        key: "relay.address".into(),
+        value: relay_addr.clone(),
+    })
+    .unwrap();
+    assert!(matches!(
+        wait_until(&mut eb, |d| matches!(
+            d,
+            EventData::Relay {
+                connected: true,
+                ..
+            }
+        )),
+        EventData::Relay {
+            connected: true,
+            ..
+        }
+    ));
+    let conv_b = secured(&mut eb);
+    wait_until(
+        &mut ea,
+        |d| matches!(d, EventData::ConversationUpdated(c) if c.id == conv_a.id && c.is_secured()),
+    );
+    wait_until(
+        &mut ea,
+        |d| matches!(d, EventData::MessageUpdated(m) if m.id == sent.id && acked(m)),
+    );
+    let EventData::MessageAdded(text) = wait_until(
+        &mut eb,
+        |d| matches!(d, EventData::MessageAdded(m) if m.text == "привет через релей"),
+    ) else {
+        unreachable!()
+    };
+    assert_eq!(text.sender, "Алиса");
+    // Оба «в сети» (проверка Ping/Pong по каналу релея).
+    assert!(contact(&a, conv_a.id).online, "Алиса не видит Боба в сети");
+    assert!(contact(&b, conv_b.id).online, "Боб не видит Алису в сети");
+    // Боб ушёл — у Алисы «не в сети».
+    drop(b);
+    drop(eb);
+    wait_until(&mut ea, |d| online(d, conv_a.id, false));
+    relay.stop();
+}

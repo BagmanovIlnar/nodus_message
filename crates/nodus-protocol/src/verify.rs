@@ -81,6 +81,47 @@ pub fn verify_hello(h: &Hello, device_pk: &[u8; 32]) -> Result<(), VerifyError> 
     verify(&preimage::hello(h)?, &h.signature, device_pk)
 }
 
+/// Доказательство регистрации у релея: подпись ключом устройства по [`preimage::relay_proof`].
+pub fn verify_relay_proof(
+    signature: &[u8],
+    hello: &Hello,
+    nonce: &[u8; 32],
+    device_pk: &[u8; 32],
+) -> Result<(), VerifyError> {
+    verify(&preimage::relay_proof(hello, nonce)?, signature, device_pk)
+}
+
+/// Регистрация у релея целиком: креденшел подписан корневым ключом `root_pk` и называет
+/// его AID, приветствие — ключом устройства из креденшела. Возвращает `(AID, ключ устройства)`.
+pub fn verify_relay_hello(
+    hello: &Hello,
+    root_pk: &[u8; 32],
+) -> Result<([u8; 32], [u8; 32]), VerifyError> {
+    let cred = hello
+        .credential
+        .as_ref()
+        .ok_or(VerifyError::Malformed("credential", "нет креденшела"))?;
+    verify_credential(cred, root_pk)?;
+    if hello.aid != preimage::aid(root_pk) {
+        return Err(VerifyError::Malformed(
+            "aid",
+            "не соответствует корневому ключу",
+        ));
+    }
+    let device_pk: [u8; 32] = cred
+        .device_pk
+        .as_slice()
+        .try_into()
+        .map_err(|_| VerifyError::Malformed("device_pk", "не 32 байта"))?;
+    verify_hello(hello, &device_pk)?;
+    let aid: [u8; 32] = hello
+        .aid
+        .as_slice()
+        .try_into()
+        .map_err(|_| VerifyError::Malformed("aid", "не 32 байта"))?;
+    Ok((aid, device_pk))
+}
+
 /// Вызов подписан ключом устройства той стороны, что его отправила.
 pub fn verify_challenge(
     signature: &[u8],

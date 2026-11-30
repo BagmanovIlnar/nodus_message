@@ -12,6 +12,7 @@ mod mls_tests;
 pub mod model;
 mod net;
 mod photo;
+mod relay;
 mod storage;
 
 pub use engine::{Command, Engine, Error, Event, EventData, Reply, Result, next_event};

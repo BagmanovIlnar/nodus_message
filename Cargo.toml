@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/nodus-core", "crates/nodus-protocol", "crates/nodus-ui"]
+members = ["crates/nodus-core", "crates/nodus-protocol", "crates/nodus-relay", "crates/nodus-ui"]
 
 [workspace.package]
 version = "0.1.0"

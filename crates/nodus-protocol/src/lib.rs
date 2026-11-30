@@ -8,17 +8,19 @@
 pub mod framing;
 pub mod invite;
 pub mod preimage;
+pub mod relay;
 mod verify;
 
 pub use invite::{INVITE_PREFIX, InviteError, invite_url, parse_invite_url, verify_invite};
 pub use preimage::{
     CHALLENGE_DOMAIN, DEVICE_CREDENTIAL_DOMAIN, DEVICE_REVOCATION_DOMAIN, ENVELOPE_SIGN_DOMAIN,
-    HELLO_DOMAIN, PreimageError, aid, challenge, device_credential, device_revocation, envelope,
-    features, hello,
+    HELLO_DOMAIN, PreimageError, RELAY_DOMAIN, aid, challenge, device_credential,
+    device_revocation, envelope, features, hello, relay_proof,
 };
+pub use relay::{RELAY_CHUNK, RelayFrame};
 pub use verify::{
     VerifyError, verify, verify_challenge, verify_credential, verify_envelope, verify_hello,
-    verify_revocation,
+    verify_relay_hello, verify_relay_proof, verify_revocation,
 };
 
 pub mod nodus {

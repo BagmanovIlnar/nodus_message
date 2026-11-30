@@ -12,6 +12,8 @@ base64 = "0.22"
 ed25519-dalek = "2"
 sha2 = "0.10"
 thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
 
 [build-dependencies]
 prost-build = "0.14.6"

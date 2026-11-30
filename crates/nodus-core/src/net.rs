@@ -2,16 +2,29 @@
 //! (`nodus-protocol`, baseline §5). Рукопожатие baseline §6 — подписанные
 //! ключом устройства Hello/HelloAck/Challenge (ADR‑028), затем KeyPackage,
 //! Welcome и шифротексты MLS; доверие корневому ключу — приглашение или
-//! первое знакомство.
-//! ponytail: без TLS и libp2p — у libp2p 0.57 нет выпущенного libp2p-stream,
-//! свой behavior — следующий заход M3; содержимое всё равно едет внутри MLS.
+//! первое знакомство. Тот же кадровый поток ходит и по каналу релея (ADR‑029,
+//! [`crate::relay`]): соединение движка — любой [`Stream`].
+//! ponytail: без TLS и libp2p — у libp2p 0.57 нет выпущенного libp2p-stream;
+//! содержимое всё равно едет внутри MLS, а NAT закрывает релей.
 
 use crate::engine::Input;
 use nodus_protocol::framing::{self, Decoder};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::sync::mpsc;
+
+/// Поток соединения движка: TCP-сокет или канал релея. Читатель и писатель —
+/// разные потоки, поэтому `shutdown` по общей ссылке.
+pub(crate) trait Stream: Read + Write + Send {
+    fn shutdown(&self) -> io::Result<()>;
+}
+
+impl Stream for TcpStream {
+    fn shutdown(&self) -> io::Result<()> {
+        TcpStream::shutdown(self, Shutdown::Both)
+    }
+}
 
 /// Кадр не больше полезной нагрузки конверта (baseline §14); лимит самого
 /// кадрирования — 2 МиБ.
@@ -107,7 +120,7 @@ pub(crate) enum Frame {
     },
 }
 
-pub(crate) fn write(stream: &mut TcpStream, frame: &Frame) -> io::Result<()> {
+pub(crate) fn write(stream: &mut impl Write, frame: &Frame) -> io::Result<()> {
     let body = postcard::to_stdvec(frame).map_err(io::Error::other)?;
     let mut wire = Vec::with_capacity(body.len() + 5);
     framing::encode(&body, &mut wire).map_err(io::Error::other)?;
@@ -115,7 +128,7 @@ pub(crate) fn write(stream: &mut TcpStream, frame: &Frame) -> io::Result<()> {
 }
 
 /// Следующий кадр; `dec` помнит недошедшие байты между вызовами.
-pub(crate) fn read(stream: &mut TcpStream, dec: &mut Decoder) -> io::Result<Frame> {
+pub(crate) fn read(stream: &mut impl Read, dec: &mut Decoder) -> io::Result<Frame> {
     let mut buf = [0u8; 16 * 1024];
     loop {
         if let Some(body) = dec.pop() {
@@ -140,7 +153,7 @@ pub(crate) fn read(stream: &mut TcpStream, dec: &mut Decoder) -> io::Result<Fram
 }
 
 /// Поток чтения соединения: кадры и обрыв уезжают в движок.
-pub(crate) fn spawn_reader(stream: TcpStream, conn_id: u64, tx: mpsc::Sender<Input>) {
+pub(crate) fn spawn_reader(stream: Box<dyn Stream>, conn_id: u64, tx: mpsc::Sender<Input>) {
     std::thread::Builder::new()
         .name("nodus-reader".into())
         .spawn(move || {
