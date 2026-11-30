@@ -18,6 +18,7 @@ postcard = { version = "1", default-features = false, features = ["use-std"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring"] }
 time = "0.3"
+getrandom = "0.4"
 
 # poll(2) для будильника читателя (unix); Windows ждёт по таймауту.
 [target.'cfg(unix)'.dependencies]

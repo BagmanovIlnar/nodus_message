@@ -31,7 +31,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -259,6 +259,11 @@ pub enum Command {
         call: i64,
         data: Vec<u8>,
     },
+    /// Кадр видео звонка (JPEG) — по каналу чата.
+    CallVideo {
+        call: i64,
+        data: Vec<u8>,
+    },
     /// Резервная копия профиля (M9) в `path` под `passphrase`.
     ExportBackup {
         path: PathBuf,
@@ -330,10 +335,12 @@ pub enum EventData {
         conversation_id: i64,
         state: CallState,
     },
-    /// Медиа звонка от собеседника (расшифровано) — интерфейсу на воспроизведение.
+    /// Медиа звонка от собеседника (расшифровано) — интерфейсу на воспроизведение;
+    /// `udp` — пришло по UDP (обход NAT удался), иначе по каналу чата.
     Media {
         call: i64,
         data: Vec<u8>,
+        udp: bool,
     },
     /// Слушаем входящие по `address` (порт из настроек или `StartListening`).
     Listening(String),
@@ -359,6 +366,17 @@ pub(crate) enum Input {
     RelayDown {
         generation: u64,
         reason: Option<String>,
+    },
+    /// Кадр медиа по UDP звонка `call` (шифротекст с заголовком «номер ‖ seq»).
+    UdpMedia {
+        call: i64,
+        from: std::net::SocketAddr,
+        data: Vec<u8>,
+    },
+    /// STUN ответил: наш внешний адрес для звонка `call`.
+    UdpStun {
+        call: i64,
+        addr: std::net::SocketAddr,
     },
     /// Релей вызывает: подписать `relay_proof` ключом устройства.
     RelayChallenge {
@@ -642,6 +660,14 @@ fn run(
             }
             Input::RelayDown { generation, reason } => {
                 core.relay_down(generation, reason, &mut emit);
+                None
+            }
+            Input::UdpMedia { call, from, data } => {
+                core.call_udp_frame(call, from, data, &mut emit);
+                None
+            }
+            Input::UdpStun { call, addr } => {
+                core.call_stun(call, addr);
                 None
             }
             Input::RelayChallenge { generation, nonce } => {
@@ -1071,7 +1097,11 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
             Reply::Ok
         }
         Command::CallMedia { call, data } => {
-            c.call_media(call, data);
+            c.call_media(call, data, false);
+            Reply::Ok
+        }
+        Command::CallVideo { call, data } => {
+            c.call_media(call, data, true);
             Reply::Ok
         }
         Command::ExportBackup { path, passphrase } => {
@@ -1292,6 +1322,111 @@ struct Call {
     state: CallState,
     since: Instant,
     seq: u32,
+    /// Медиа по UDP (ADR‑031): наш сокет, поток читает и шлёт события движку.
+    udp: Option<Arc<std::net::UdpSocket>>,
+    /// Кандидаты собеседника («адрес:порт») и подтверждённый — откуда пришёл пакет.
+    cands: Vec<std::net::SocketAddr>,
+    remote: Option<std::net::SocketAddr>,
+    /// Последний принятый номер кадра (TCP и UDP дублируют друг друга).
+    last_in: Option<u32>,
+    /// Когда по UDP пришёл действительный кадр: пока свежо — аудио только по UDP.
+    last_udp_at: Option<Instant>,
+    /// Читающему потоку — остановиться.
+    stop: Arc<AtomicBool>,
+}
+
+/// Вид медиа: первый байт кадра.
+const MEDIA_AUDIO: u8 = 0;
+const MEDIA_VIDEO: u8 = 1;
+
+/// UDP‑сокет звонка: кандидаты «ip:порт» с точки зрения `targets` (для
+/// localhost — 127.0.0.1), поток чтения медиа; `stun` — адрес релея: поток сам
+/// спросит его об нашем внешнем адресе и пришлёт `UdpStun`.
+fn open_udp(
+    call: i64,
+    targets: &[String],
+    stun: Option<std::net::SocketAddr>,
+    tx: mpsc::Sender<Input>,
+) -> (Arc<UdpSocket>, Vec<String>, Arc<AtomicBool>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let fallback = || {
+        (
+            Arc::new(UdpSocket::bind("127.0.0.1:0").expect("udp")),
+            Vec::new(),
+            stop.clone(),
+        )
+    };
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+        return fallback();
+    };
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(300)));
+    let port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
+    let mut ips: Vec<std::net::IpAddr> = Vec::new();
+    for t in targets {
+        let Ok(probe) = UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        // Адрес со схемой (`tls://`) — только хост и порт.
+        let addr = t.rsplit_once("://").map_or(t.as_str(), |(_, rest)| rest);
+        if probe.connect(addr).is_ok()
+            && let Ok(local) = probe.local_addr()
+            && !ips.contains(&local.ip())
+        {
+            ips.push(local.ip());
+        }
+    }
+    if ips.is_empty() {
+        ips.push(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    }
+    let cands: Vec<String> = ips.iter().map(|ip| format!("{ip}:{port}")).collect();
+    let sock = Arc::new(sock);
+    let (reader, flag) = (sock.clone(), stop.clone());
+    std::thread::Builder::new()
+        .name("nodus-call-udp".into())
+        .spawn(move || {
+            let mut buf = [0u8; 1500];
+            // STUN: до трёх попыток по 400 мс, ответ — по совпадению транзакции.
+            let stun_req = stun.map(|_| nodus_protocol::stun::binding_request());
+            let mut tries = 0u8;
+            let mut next_try = std::time::Instant::now();
+            while !flag.load(Ordering::Relaxed) {
+                if let (Some(server), Some(req)) = (stun, stun_req.as_ref())
+                    && tries < 3
+                    && std::time::Instant::now() >= next_try
+                {
+                    tries += 1;
+                    next_try = std::time::Instant::now() + Duration::from_millis(400);
+                    let _ = reader.send_to(req, server);
+                }
+                match reader.recv_from(&mut buf) {
+                    Ok((n, from)) => {
+                        if n > 12 && buf[..8] == call.to_be_bytes() {
+                            if tx
+                                .send(Input::UdpMedia {
+                                    call,
+                                    from,
+                                    data: buf[..n].to_vec(),
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        } else if let Some(req) = &stun_req
+                            && let Some(ext) = nodus_protocol::stun::mapped_address(&buf[..n], req)
+                            && tx.send(Input::UdpStun { call, addr: ext }).is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            || e.kind() == io::ErrorKind::TimedOut => {}
+                    Err(_) => break,
+                }
+            }
+        })
+        .ok();
+    (sock, cands, stop)
 }
 
 /// Звонок без ответа дольше этого — кладём трубку.
@@ -1330,6 +1465,7 @@ impl Core {
         let id = self.now();
         let mut key = [0u8; 32];
         getrandom::fill(&mut key).map_err(|e| Error::Invalid(e.to_string()))?;
+        let (udp, cands, stop) = self.open_udp(id, Some(&conv));
         if online {
             let group = GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default());
             let offer = self.mls.encrypt(
@@ -1337,6 +1473,7 @@ impl Core {
                 &App::CallOffer {
                     id,
                     key: key.to_vec(),
+                    cands,
                 },
             )?;
             self.send_to_aid(&peer, Frame::Mls(offer))?;
@@ -1355,6 +1492,12 @@ impl Core {
                 state,
                 since: Instant::now(),
                 seq: 0,
+                udp: Some(udp),
+                cands: Vec::new(),
+                remote: None,
+                last_in: None,
+                last_udp_at: None,
+                stop,
             },
         );
         emit(EventData::Call {
@@ -1478,11 +1621,13 @@ impl Core {
             let conv = storage::conversation(&self.conn, conv)?
                 .ok_or_else(|| Error::NotFound(format!("чат {conv}")))?;
             let group = GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default());
+            let cands = self.my_cands(&id, &conv);
             let offer = self.mls.encrypt(
                 &group,
                 &App::CallOffer {
                     id,
                     key: key.to_vec(),
+                    cands,
                 },
             )?;
             self.send_to_aid(aid, Frame::Mls(offer))?;
@@ -1506,7 +1651,8 @@ impl Core {
         let conv = storage::conversation(&self.conn, conversation_id)?
             .ok_or_else(|| Error::NotFound(format!("чат {conversation_id}")))?;
         let group = GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default());
-        let answer = self.mls.encrypt(&group, &App::CallAnswer { id })?;
+        let cands = self.my_cands(&id, &conv);
+        let answer = self.mls.encrypt(&group, &App::CallAnswer { id, cands })?;
         self.send_to_aid(&self.calls[&id].peer.clone(), Frame::Mls(answer))?;
         let call = self.calls.get_mut(&id).expect("есть");
         (call.state, call.since, call.seq) = (CallState::Active, Instant::now(), 0);
@@ -1533,8 +1679,70 @@ impl Core {
         Ok(())
     }
 
-    /// Кадр медиа собеседнику: шифр ключом звонка, nonce = номер ‖ seq.
-    fn call_media(&mut self, call: i64, data: Vec<u8>) {
+    /// Наши кандидаты для звонка: по сокету, что уже открыт («ip:порт»).
+    fn my_cands(&self, call: &i64, conv: &Conversation) -> Vec<String> {
+        let port = self
+            .calls
+            .get(call)
+            .and_then(|c| c.udp.as_ref())
+            .and_then(|u| u.local_addr().ok())
+            .map(|a| a.port())
+            .unwrap_or(0);
+        let mut ips: Vec<std::net::IpAddr> = self
+            .listener
+            .filter(|a| !a.ip().is_unspecified())
+            .map(|a| a.ip())
+            .into_iter()
+            .collect();
+        for t in [self.relay_addr.clone(), conv.address.clone()]
+            .into_iter()
+            .flatten()
+        {
+            let addr = t.rsplit_once("://").map_or(t.as_str(), |(_, rest)| rest);
+            let Ok(probe) = UdpSocket::bind("0.0.0.0:0") else {
+                continue;
+            };
+            if probe.connect(addr).is_ok()
+                && let Ok(local) = probe.local_addr()
+                && !ips.contains(&local.ip())
+            {
+                ips.push(local.ip());
+            }
+        }
+        if ips.is_empty() {
+            ips.push(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        }
+        ips.iter().map(|ip| format!("{ip}:{port}")).collect()
+    }
+
+    /// Сокет звонка и поток чтения; `cands` — «ip:порт» с точки зрения адреса
+    /// собеседника и релея; STUN — через релей, если он есть.
+    fn open_udp(
+        &self,
+        call: i64,
+        conv: Option<&Conversation>,
+    ) -> (Arc<UdpSocket>, Vec<String>, Arc<AtomicBool>) {
+        let targets: Vec<String> = [
+            self.relay_addr.clone(),
+            conv.and_then(|c| c.address.clone()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let stun = self.relay_addr.as_deref().and_then(|r| {
+            r.rsplit_once("://")
+                .map_or(r, |(_, rest)| rest)
+                .to_socket_addrs()
+                .ok()?
+                .next()
+        });
+        open_udp(call, &targets, stun, self.tx.clone())
+    }
+
+    /// Кадр медиа собеседнику: первый байт — вид, дальше шифр ключом звонка,
+    /// nonce = номер ‖ seq. Аудио дублируется по UDP (кандидаты собеседника),
+    /// пока не подтверждён адрес; видео — только по каналу чата.
+    fn call_media(&mut self, call: i64, data: Vec<u8>, video: bool) {
         let Some(c) = self
             .calls
             .get_mut(&call)
@@ -1544,11 +1752,27 @@ impl Core {
         };
         let seq = c.seq;
         c.seq = c.seq.wrapping_add(1);
+        // UDP подтверждён свежим кадром оттуда — аудио идёт только по UDP;
+        // иначе — по обоим путям сразу (дырокол и страховка).
+        let udp_live = !video
+            && c.remote.is_some()
+            && c.last_udp_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+        let (key, peer, udp, targets) = (
+            c.key,
+            c.peer.clone(),
+            c.udp.clone(),
+            match c.remote {
+                Some(r) => vec![r],
+                None => c.cands.clone(),
+            },
+        );
         let mut nonce = [0u8; 12];
         nonce[..8].copy_from_slice(&call.to_be_bytes());
         nonce[8..].copy_from_slice(&seq.to_be_bytes());
-        let mut body = data;
-        let tag = match ChaCha20Poly1305::new(Key::from_slice(&c.key)).encrypt_in_place_detached(
+        let mut body = vec![if video { MEDIA_VIDEO } else { MEDIA_AUDIO }];
+        body.extend_from_slice(&data);
+        let tag = match ChaCha20Poly1305::new(Key::from_slice(&key)).encrypt_in_place_detached(
             Nonce::from_slice(&nonce),
             b"",
             &mut body,
@@ -1557,7 +1781,21 @@ impl Core {
             Err(_) => return,
         };
         body.extend_from_slice(&tag);
-        let peer = c.peer.clone();
+        let mut packet = Vec::with_capacity(12 + body.len());
+        if !video
+            && !targets.is_empty()
+            && let Some(sock) = &udp
+        {
+            packet.extend_from_slice(&call.to_be_bytes());
+            packet.extend_from_slice(&seq.to_be_bytes());
+            packet.extend_from_slice(&body);
+            for t in &targets {
+                let _ = sock.send_to(&packet, t);
+            }
+        }
+        if udp_live {
+            return;
+        }
         let _ = self.send_to_aid(
             &peer,
             Frame::Media {
@@ -1590,7 +1828,9 @@ impl Core {
                 let _ = self.send_to_aid(&peer, Frame::Mls(end));
             }
         }
-        self.calls.remove(&id);
+        if let Some(c) = self.calls.remove(&id) {
+            c.stop.store(true, Ordering::Relaxed);
+        }
         emit(EventData::Call {
             call: id,
             conversation_id: conv,
@@ -1603,6 +1843,7 @@ impl Core {
         &mut self,
         id: i64,
         key: Vec<u8>,
+        cands: Vec<String>,
         conv: &Conversation,
         from: &[u8],
         emit: &mut impl FnMut(EventData),
@@ -1618,6 +1859,7 @@ impl Core {
             self.send_to_aid(from, Frame::Mls(end))?;
             return Ok(());
         }
+        let (udp, _, stop) = self.open_udp(id, Some(conv));
         self.calls.insert(
             id,
             Call {
@@ -1627,6 +1869,12 @@ impl Core {
                 state: CallState::Ringing,
                 since: Instant::now(),
                 seq: 0,
+                udp: Some(udp),
+                cands: parse_cands(&cands),
+                remote: None,
+                last_in: None,
+                last_udp_at: None,
+                stop,
             },
         );
         emit(EventData::Call {
@@ -1637,7 +1885,7 @@ impl Core {
         Ok(())
     }
 
-    /// Кадр медиа от собеседника: расшифровали — интерфейсу, иначе тихо.
+    /// Кадр медиа от собеседника по каналу чата.
     fn call_frame(
         &mut self,
         call: i64,
@@ -1646,17 +1894,65 @@ impl Core {
         from: &[u8],
         emit: &mut impl FnMut(EventData),
     ) {
-        let Some(c) = self
+        if !self
             .calls
             .get(&call)
-            .filter(|c| c.state == CallState::Active && c.peer == from)
-        else {
+            .is_some_and(|c| c.state == CallState::Active && c.peer == from)
+        {
             return;
+        }
+        self.call_decrypt(call, seq, data, false, emit);
+    }
+
+    /// Кадр по UDP: заголовок «номер ‖ seq ‖ шифротекст»; подлинность — самим
+    /// ключом звонка (есть только у собеседника). Первый действительный пакет
+    /// закрепляет адрес — дальше шлём туда.
+    fn call_udp_frame(
+        &mut self,
+        call: i64,
+        from: std::net::SocketAddr,
+        packet: Vec<u8>,
+        emit: &mut impl FnMut(EventData),
+    ) {
+        if packet.len() < 12 + 17 || packet[..8] != call.to_be_bytes() {
+            return;
+        }
+        let seq = u32::from_be_bytes(packet[8..12].try_into().expect("4 байта"));
+        let first = self.calls.get(&call).is_some_and(|c| c.remote.is_none());
+        if first {
+            trace(format!("звонок {call}: медиа по UDP с {from}"));
+        }
+        if let Some(c) = self.calls.get_mut(&call) {
+            c.remote = Some(from);
+        }
+        if self.call_decrypt(call, seq, packet[12..].to_vec(), true, emit)
+            && let Some(c) = self.calls.get_mut(&call)
+        {
+            c.last_udp_at = Some(Instant::now());
+        }
+    }
+
+    /// Общее для обоих путей: повтор (TCP и UDP дублируют) — мимо; расшифровали
+    /// — интерфейсу. `true` — кадр действительный (даже если повтор).
+    fn call_decrypt(
+        &mut self,
+        call: i64,
+        seq: u32,
+        data: Vec<u8>,
+        udp: bool,
+        emit: &mut impl FnMut(EventData),
+    ) -> bool {
+        let Some(c) = self
+            .calls
+            .get_mut(&call)
+            .filter(|c| c.state == CallState::Active)
+        else {
+            return false;
         };
+        let key = c.key;
         let mut nonce = [0u8; 12];
         nonce[..8].copy_from_slice(&call.to_be_bytes());
         nonce[8..].copy_from_slice(&seq.to_be_bytes());
-        let key = c.key;
         let mut body = data;
         let tag = body.split_off(body.len().saturating_sub(16));
         if ChaCha20Poly1305::new(Key::from_slice(&key))
@@ -1669,10 +1965,51 @@ impl Core {
             .is_err()
         {
             trace("звонок: кадр медиа не разобран");
-            return;
+            return false;
         }
-        emit(EventData::Media { call, data: body });
+        // Повтор по другому пути: уже приняли этот или более поздний кадр.
+        let dup = self
+            .calls
+            .get(&call)
+            .and_then(|c| c.last_in)
+            .is_some_and(|l| seq <= l);
+        if let Some(c) = self.calls.get_mut(&call) {
+            c.last_in = Some(c.last_in.map_or(seq, |l: u32| l.max(seq)));
+        }
+        if !dup {
+            emit(EventData::Media {
+                call,
+                data: body,
+                udp,
+            });
+        }
+        true
     }
+
+    /// Поздний кандидат: `CallCand` внутри MLS или ответ STUN по нашему сокету.
+    fn call_stun(&mut self, call: i64, addr: std::net::SocketAddr) {
+        let Some(conv) = self.calls.get(&call).map(|c| c.conv) else {
+            return;
+        };
+        let Ok(Some(conv)) = storage::conversation(&self.conn, conv) else {
+            return;
+        };
+        let group = GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default());
+        if let Ok(wire) = self.mls.encrypt(
+            &group,
+            &App::CallCand {
+                id: call,
+                cand: addr.to_string(),
+            },
+        ) {
+            let _ = self.send_to_aid(&self.calls[&call].peer.clone(), Frame::Mls(wire));
+        }
+    }
+}
+
+/// «ip:порт» → адреса; мусор — мимо.
+fn parse_cands(cands: &[String]) -> Vec<std::net::SocketAddr> {
+    cands.iter().filter_map(|c| c.parse().ok()).collect()
 }
 
 /// Офлайн‑участник новой группы: в `deferred_adds` с группой 0 — после создания
@@ -2536,25 +2873,34 @@ impl Core {
                     emit(EventData::ConversationUpdated(conv.clone()));
                 }
             }
-            App::CallOffer { id, key } => {
+            App::CallOffer { id, key, cands } => {
                 // Звонки — только личные (в группе предложения игнорируем).
                 if !group_chat {
-                    self.call_offered(id, key, &conv, &from, emit)?;
+                    self.call_offered(id, key, cands, &conv, &from, emit)?;
                 }
             }
-            App::CallAnswer { id } => {
+            App::CallAnswer { id, cands } => {
                 if !group_chat
                     && let Some(c) = self
                         .calls
                         .get_mut(&id)
                         .filter(|c| c.state == CallState::Outgoing)
                 {
+                    c.cands = parse_cands(&cands);
                     (c.state, c.since, c.seq) = (CallState::Active, Instant::now(), 0);
                     emit(EventData::Call {
                         call: id,
                         conversation_id: conv.id,
                         state: CallState::Active,
                     });
+                }
+            }
+            App::CallCand { id, cand } => {
+                if let Some(c) = self.calls.get_mut(&id)
+                    && let Ok(a) = cand.parse::<std::net::SocketAddr>()
+                    && !c.cands.contains(&a)
+                {
+                    c.cands.push(a);
                 }
             }
             App::CallEnd { id } => {

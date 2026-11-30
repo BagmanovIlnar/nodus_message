@@ -3223,21 +3223,46 @@ fn call_goes_through_mls_signalling_and_encrypted_media() {
         })
         .unwrap();
     }
+    // Аудио идёт и по UDP, и по каналу чата: дублей нет, ровно по одному кадру;
+    // Боб видел UDP от Алисы — его ответ пойдёт только по UDP (обход NAT сработал).
     for i in 0..3u8 {
-        assert!(matches!(
-            wait_until(&mut eb, |d| matches!(d, EventData::Media { .. })),
-            EventData::Media { call, data } if call == call_b && data == vec![i; 320]
-        ));
+        let got = wait_until(&mut eb, |d| matches!(d, EventData::Media { .. }));
+        assert!(
+            matches!(&got, EventData::Media { call, data, .. } if *call == call_b && *data == [vec![0u8], vec![i; 320]].concat()),
+            "{got:?}"
+        );
+    }
+    let quiet_until = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    while let Ok(ev) = eb.try_recv() {
+        assert!(
+            !matches!(ev.data, EventData::Media { .. }),
+            "дубль: {:?}",
+            ev.data
+        );
+    }
+    while std::time::Instant::now() < quiet_until {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        while let Ok(ev) = eb.try_recv() {
+            assert!(
+                !matches!(ev.data, EventData::Media { .. }),
+                "дубль: {:?}",
+                ev.data
+            );
+        }
     }
     b.call_blocking(Command::CallMedia {
         call: call_b,
         data: vec![9; 320],
     })
     .unwrap();
-    assert!(matches!(
-        wait_until(&mut ea, |d| matches!(d, EventData::Media { .. })),
-        EventData::Media { call, data } if call == call_a && data == vec![9; 320]
-    ));
+    assert!(
+        matches!(
+            wait_until(&mut ea, |d| matches!(d, EventData::Media { .. })),
+            EventData::Media { call, data, udp: true, .. }
+                if call == call_a && data == [vec![0u8], vec![9; 320]].concat()
+        ),
+        "ответ Боба — по UDP"
+    );
     // Боб положил — у обоих «закончился»; после звонка трубку не положить.
     b.call_blocking(Command::CallHangup {
         conversation_id: cb.id,

@@ -237,6 +237,8 @@ pub struct Relay {
     listener: TcpListener,
     reg: Arc<Mutex<Registry>>,
     stop: Arc<AtomicBool>,
+    /// Порт STUN по UDP (тот же, что TCP); `None` — не запущен.
+    pub stun_port: Option<u16>,
 }
 
 impl Relay {
@@ -349,6 +351,8 @@ fn serve_impl(
     let reg = Arc::new(Mutex::new(registry));
     let (next_pipe, next_gen) = (Arc::new(AtomicU64::new(1)), Arc::new(AtomicU64::new(1)));
     let stop = Arc::new(AtomicBool::new(false));
+    // STUN на том же порту по UDP: внешний адрес клиента для звонков (ADR‑031).
+    let stun_port = stun_server(&listener, stop.clone());
     listener.set_nonblocking(true)?;
     std::thread::Builder::new()
         .name("nodus-relay-accept".into())
@@ -397,7 +401,48 @@ fn serve_impl(
         listener,
         reg,
         stop,
+        stun_port,
     })
+}
+
+/// UDP‑слушатель STUN на порту релея; `None`, если порт по UDP не занялся.
+fn stun_server(listener: &TcpListener, stop: Arc<AtomicBool>) -> Option<u16> {
+    let addr = listener.local_addr().ok()?;
+    let udp = match std::net::UdpSocket::bind(addr) {
+        Ok(u) => u,
+        Err(e) => {
+            eprintln!("nodus-relay: STUN по UDP не запущен ({e}) — звонки без обхода NAT");
+            return None;
+        }
+    };
+    let port = udp.local_addr().ok()?.port();
+    udp.set_read_timeout(Some(Duration::from_millis(500)))
+        .ok()?;
+    std::thread::Builder::new()
+        .name("nodus-relay-stun".into())
+        .spawn(move || {
+            let mut buf = [0u8; 548];
+            while !stop.load(Ordering::Relaxed) {
+                match udp.recv_from(&mut buf) {
+                    Ok((n, peer)) => {
+                        if nodus_protocol::stun::is_binding_request(&buf[..n])
+                            && let Some(resp) =
+                                Some(nodus_protocol::stun::binding_response(&buf[..n], peer))
+                            && !resp.is_empty()
+                            && udp.send_to(&resp, peer).is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut => {}
+                    Err(_) => break,
+                }
+            }
+        })
+        .ok()?;
+    Some(port)
 }
 
 /// Одна сессия: регистрация, затем кадры до обрыва или простоя. Поток сессии

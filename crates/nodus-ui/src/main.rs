@@ -2,6 +2,7 @@
 //! база, ключи и сеть — в `nodus-core`; сюда приходят ответы на команды и события.
 
 mod audio;
+mod camera;
 mod demo;
 mod i18n;
 mod theme;
@@ -118,6 +119,8 @@ pub enum Message {
     CallAccept,
     CallHangup,
     CallToggleMute,
+    /// Включить/выключить камеру в разговоре (видео собеседнику, M8).
+    CallCamera,
     /// Кусок медиа с микрофона — движку (`CallMedia`).
     CallMediaOut(Vec<u8>),
     /// Вложение не скачалось — начать заново.
@@ -1833,17 +1836,37 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                         since,
                         muted: false,
                         player,
+                        video: None,
+                        camera: None,
                     });
                 }
             }
-            EventData::Media { call, data } => {
+            EventData::Media { call, data, .. } => {
                 if let Some(c) = app
                     .call
-                    .as_ref()
+                    .as_mut()
                     .filter(|c| c.call == call && c.state == CallState::Active)
-                    && let Some(player) = &c.player
                 {
-                    player.push(&data);
+                    match data.first() {
+                        // Видео: JPEG → RGBA в окно (320×240, 10 кадров/с — успеваем).
+                        Some(1) => {
+                            if let Ok(img) = image::load_from_memory(&data[1..]) {
+                                let rgba = img.to_rgba8();
+                                let (w, h) = (rgba.width(), rgba.height());
+                                c.video = Some(iced::widget::image::Handle::from_rgba(
+                                    w,
+                                    h,
+                                    rgba.into_raw(),
+                                ));
+                            }
+                        }
+                        // Аудио: µ-law 16 кГц — в плеер.
+                        _ => {
+                            if let Some(player) = &c.player {
+                                player.push(&data[1..]);
+                            }
+                        }
+                    }
                 }
             }
             EventData::Relay { connected, address } => {
@@ -2318,6 +2341,33 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 c.muted = !c.muted;
             }
         }
+        Message::CallCamera => {
+            if let Some(c) = app.call.as_mut().filter(|c| c.state == CallState::Active) {
+                if c.camera.take().is_some() {
+                    // Выключили: поток кадров кончится сам (отправитель умер).
+                } else {
+                    match camera::Camera::start() {
+                        Ok((cam, rx)) => {
+                            // Кадры — прямо движку, минуя окно (10 кадров/с JPEG).
+                            let (engine, call) = (app.engine.clone(), c.call);
+                            std::thread::Builder::new()
+                                .name("nodus-call-video".into())
+                                .spawn(move || {
+                                    for frame in rx {
+                                        let _ = engine.call_blocking(Command::CallVideo {
+                                            call,
+                                            data: frame,
+                                        });
+                                    }
+                                })
+                                .expect("поток видео");
+                            c.camera = Some(cam);
+                        }
+                        Err(e) => app.banner = Some(e),
+                    }
+                }
+            }
+        }
         Message::CallMediaOut(chunk) => {
             if let Some(c) = &app.call
                 && !c.muted
@@ -2562,6 +2612,9 @@ struct CallUi {
     since: Instant,
     muted: bool,
     player: Option<audio::StreamPlayer>,
+    /// Последний кадр видео собеседника и наша включённая камера (M8).
+    video: Option<iced::widget::image::Handle>,
+    camera: Option<camera::Camera>,
 }
 
 /// Запись закончена: короче полсекунды — не сообщение; иначе файл `.nvoice`

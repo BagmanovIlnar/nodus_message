@@ -1881,17 +1881,32 @@ fn call_bar(call: &CallUi, p: Palette) -> El<'static> {
                 },
                 Message::CallToggleMute,
             ),
+            action(
+                if call.camera.is_some() {
+                    "Выкл. камеру"
+                } else {
+                    "Вкл. камеру"
+                },
+                Message::CallCamera,
+            ),
             action("Завершить", Message::CallHangup),
         ]
         .spacing(6.0)
         .into(),
         _ => action("Завершить", Message::CallHangup).into(),
     };
-    container(
-        row![label, space::horizontal(), buttons]
-            .align_y(Alignment::Center)
-            .padding(pad(8.0, 12.0, 8.0, 14.0)),
-    )
+    // Видео собеседника — над полосой звонка, 160 px по ширине.
+    let video: El<'static> = match &call.video {
+        Some(handle) => container(iced::widget::image(handle).width(Length::Fixed(160.0)))
+            .padding(pad(8.0, 12.0, 0.0, 14.0))
+            .into(),
+        None => space::vertical().height(0.0).into(),
+    };
+    container(column![
+        video,
+        row![label, space::horizontal(), buttons].align_y(Alignment::Center)
+    ])
+    .padding(pad(8.0, 12.0, 8.0, 0.0))
     .width(Length::Fill)
     .style(move |_| theme::surface(p.accent_bg, 0.0))
     .into()

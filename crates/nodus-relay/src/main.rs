@@ -84,6 +84,9 @@ fn main() {
         None => nodus_relay::serve_with_spool(listener, spool_dir),
     }
     .expect("не удалось запустить релей");
+    if let Some(port) = relay.stun_port {
+        println!("nodus-relay: STUN (UDP) на порту {port}");
+    }
     loop {
         std::thread::sleep(std::time::Duration::from_secs(3600));
         let (peers, pipes, spooled) = relay.stats();

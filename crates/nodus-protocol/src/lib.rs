@@ -9,6 +9,7 @@ pub mod framing;
 pub mod invite;
 pub mod preimage;
 pub mod relay;
+pub mod stun;
 pub mod tls;
 mod verify;
 
