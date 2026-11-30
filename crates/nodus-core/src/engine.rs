@@ -2012,8 +2012,13 @@ impl Core {
         {
             return; // уже этот
         }
+        let changed = self.relay_addr.as_deref() != Some(address.as_str());
         self.relay_addr = Some(address);
         self.drop_relay();
+        if changed && storage::set_setting(&self.conn, "relay.fp", "").is_ok() {
+            // Другой релей — другой сертификат: закрепляем заново при подключении.
+            emit(EventData::SettingsChanged("relay.fp".into(), String::new()));
+        }
         self.relay_connect();
     }
 
