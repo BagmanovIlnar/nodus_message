@@ -386,6 +386,7 @@ fn toggle_reaction(m: &mut CoreMessage, emoji: &str, on: bool) {
                 emoji: emoji.to_owned(),
                 count: 1,
                 mine: true,
+                names: vec!["Вы".into()],
             }),
         }
     }

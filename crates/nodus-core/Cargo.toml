@@ -29,6 +29,7 @@ ed25519-dalek = "2"
 nodus-protocol = { path = "../nodus-protocol" }
 prost = "0.14.6"
 chacha20poly1305 = "0.10"
+argon2 = "0.5"
 
 [dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["rt"] }

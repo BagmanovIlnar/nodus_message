@@ -323,11 +323,13 @@ pub fn demo(stress: usize) -> Vec<Chat> {
             emoji: "👍".into(),
             count: 2,
             mine: true,
+            names: vec!["Вы".into(), "Боб".into()],
         },
         nodus_core::Reaction {
             emoji: "❤".into(),
             count: 1,
             mine: false,
+            names: vec!["Боб".into()],
         },
     ];
     chats.push(Chat {

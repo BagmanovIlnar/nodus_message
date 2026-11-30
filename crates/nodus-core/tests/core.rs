@@ -3177,7 +3177,7 @@ fn backup_export_and_restore_keep_history() {
         "короткий пароль не берём"
     );
     let bytes = std::fs::read(&path).unwrap();
-    assert_eq!(&bytes[..13], b"NODUS-BACKUP2");
+    assert_eq!(&bytes[..13], b"NODUS-BACKUP3");
     let (key, db, files) = nodus_core::backup::restore(&bytes, "пароль-123").unwrap();
     assert_eq!(
         files,
@@ -3451,6 +3451,86 @@ fn reactions_travel_inside_mls_and_toggle() {
 
 /// Офлайн‑участника можно добавить в готовую группу: добавление ждёт его
 /// появления (`deferred_adds`), Welcome уходит, как только соединение проверено.
+/// Новая группа с офлайн‑участником: создаётся из тех, кто в сети, офлайн —
+/// добавится, когда появится (Welcome должен дойти).
+#[test]
+fn new_group_is_created_without_offline_member_who_joins_later() {
+    let dir = fresh_dir("group-new-offline");
+    let (a, b, c) = (
+        open_in(&dir, "a.db", 1),
+        open_in(&dir, "b.db", 2),
+        open_in(&dir, "c.db", 3),
+    );
+    let (mut ea, mut eb, mut ec) = (a.subscribe(), b.subscribe(), c.subscribe());
+    for (e, name) in [(&a, "Алиса"), (&b, "Боб"), (&c, "Кэрол")] {
+        e.call_blocking(Command::SetSetting {
+            key: "profile.name".into(),
+            value: name.into(),
+        })
+        .unwrap();
+    }
+    let addr_b = listening(&b);
+    let addr_c = listening(&c);
+    let _ = listening(&a);
+    a.call_blocking(Command::Connect { target: addr_b })
+        .unwrap();
+    a.call_blocking(Command::Connect { target: addr_c })
+        .unwrap();
+    let (_cb, cc) = (dm_secured(&mut eb), dm_secured(&mut ec));
+    let mut mine = Vec::new();
+    wait_until(&mut ea, |d| {
+        if let EventData::ConversationUpdated(c) = d
+            && c.is_secured()
+            && !mine.iter().any(|x: &Conversation| x.id == c.id)
+        {
+            mine.push(c.clone());
+        }
+        mine.len() == 2
+    });
+    let mine = |who: &str| mine.iter().find(|c| c.title == who).unwrap().id;
+    let mut carol_up = false;
+    wait_until(&mut ea, |d| {
+        carol_up |= online(d, mine("Кэрол"), true);
+        carol_up
+    });
+    drop(c);
+    drop(ec);
+    wait_until(&mut ea, |d| online(d, mine("Кэрол"), false));
+    // Кэрол офлайн: группа создаётся с Бобом сразу, Кэрол — «когда появится».
+    a.call_blocking(Command::CreateGroup {
+        name: "Трио".into(),
+        members: vec![mine("Боб"), mine("Кэрол")],
+    })
+    .unwrap();
+    let notice = wait_until(&mut ea, |d| matches!(d, EventData::Notice(_)));
+    assert!(
+        matches!(&notice, EventData::Notice(s) if s.contains("Кэрол") && s.contains("не в сети")),
+        "{notice:?}"
+    );
+    let ga = group_chat(&mut ea, "Трио");
+    let gb = group_chat(&mut eb, "Трио");
+    assert_eq!(members(&a, ga.id).len(), 2, "пока двое");
+    assert_eq!(members(&b, gb.id).len(), 2, "у Боба двое");
+    // Только офлайн — группы нет.
+    a.call_blocking(Command::CreateGroup {
+        name: "Пусто".into(),
+        members: vec![mine("Кэрол")],
+    })
+    .unwrap_err();
+    // Кэрол возвращается — Welcome уходит сам, у неё группа «Трио».
+    let c = open_in(&dir, "c.db", 3);
+    let mut ec = c.subscribe();
+    let _ = listening(&c);
+    c.call_blocking(Command::Reconnect {
+        conversation_id: cc.id,
+    })
+    .unwrap();
+    wait_until(&mut ea, |d| online(d, mine("Кэрол"), true));
+    let gc = group_chat(&mut ec, "Трио");
+    assert_eq!(members(&a, ga.id).len(), 3, "трое у Алисы");
+    assert_eq!(members(&c, gc.id).len(), 3, "трое у Кэрол");
+}
+
 #[test]
 fn group_adds_offline_member_when_they_come_online() {
     let dir = fresh_dir("group-deferred");

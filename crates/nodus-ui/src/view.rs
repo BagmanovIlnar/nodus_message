@@ -290,17 +290,32 @@ fn reaction_chip(
         .into()
 }
 
-/// Реакции под бабблом; клик — поставить/снять свою.
+/// Реакции под бабблом; клик — поставить/снять свою, наведение — кто поставил.
 fn reactions_row(m: &Msg, p: Palette) -> El<'static> {
     let mut row = row![].spacing(4.0);
     for r in &m.reactions {
-        row = row.push(reaction_chip(
+        let chip = reaction_chip(
             &r.emoji,
             Some(r.count),
             r.mine,
             p,
             Message::React(m.clone(), r.emoji.clone(), !r.mine),
-        ));
+        );
+        row = row.push(if r.names.is_empty() {
+            chip
+        } else {
+            iced::widget::tooltip(
+                chip,
+                container(text(r.names.join(", ")).size(13.0).color(p.window_bg))
+                    .padding([6.0, 10.0])
+                    .style(move |t: &iced::Theme| container::Style {
+                        background: Some(p.window_fg.into()),
+                        ..container::rounded_box(t)
+                    }),
+                iced::widget::tooltip::Position::Top,
+            )
+            .into()
+        });
     }
     row.into()
 }

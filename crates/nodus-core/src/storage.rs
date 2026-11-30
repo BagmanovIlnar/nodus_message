@@ -23,10 +23,11 @@ macro_rules! msg_head {
         "m.id, m.conversation_id, m.sender, m.at, m.text, m.attachment, m.reply_to, m.edited, m.service, o.state, m.forwarded_from, f.len, f.got, (SELECT COUNT(*) FROM receipts r WHERE r.message_id = m.id AND r.read = 1), (SELECT COUNT(*) FROM members x WHERE x.conversation_id = m.conversation_id) - 1,"
     };
 }
-/// Реакции: «эмодзи ␟ mine» через «␞» (`parse_reactions`).
+/// Реакции: «эмодзи ␟ mine ␟ имя» через «␞» (`parse_reactions`). Имя — личный
+/// чат с этим AID, участник группы или «Вы».
 macro_rules! msg_reactions {
     () => {
-        " (SELECT group_concat(emoji || char(31) || (aid = (SELECT aid FROM identity WHERE id = 1)), char(30)) FROM reactions x WHERE x.message_id = m.id)"
+        " (SELECT group_concat(emoji || char(31) || (aid = (SELECT aid FROM identity WHERE id = 1)) || char(31) || CASE WHEN aid = (SELECT aid FROM identity WHERE id = 1) THEN 'Вы' ELSE COALESCE((SELECT c.title FROM conversations c WHERE c.peer_aid = x.aid LIMIT 1), (SELECT name FROM members mb WHERE mb.aid = x.aid AND mb.conversation_id = m.conversation_id), '') END, char(30)) FROM reactions x WHERE x.message_id = m.id)"
     };
 }
 /// `SELECT` с полями сообщения и общими `JOIN` (без `WHERE`).
@@ -1009,29 +1010,39 @@ pub(crate) fn delete_remote(
     }
 }
 
-/// Реакции из `MSG_COLUMNS`: «эмодзи ␟ 0|1 ␞ …» → по эмодзи, по убыванию.
+/// Реакции из `MSG_COLUMNS`: «эмодзи ␟ 0|1 ␟ имя ␞ …» → по эмодзи, по убыванию.
 fn parse_reactions(raw: Option<String>) -> rusqlite::Result<Vec<Reaction>> {
     let Some(raw) = raw else {
         return Ok(Vec::new());
     };
     let mut out: Vec<Reaction> = Vec::new();
     for one in raw.split('\u{1e}') {
-        let (emoji, mine) = one.split_once('\u{1f}').ok_or_else(|| {
+        let (emoji, rest) = one.split_once('\u{1f}').ok_or_else(|| {
             rusqlite::Error::FromSqlConversionFailure(
                 15,
                 rusqlite::types::Type::Text,
                 "реакции".into(),
             )
         })?;
+        let (mine, name) = rest.split_once('\u{1f}').unwrap_or((rest, ""));
+        let name = name.trim();
         match out.iter_mut().find(|r| r.emoji == emoji) {
             Some(r) => {
                 r.count += 1;
                 r.mine |= mine == "1";
+                if !name.is_empty() && !r.names.iter().any(|n| n == name) {
+                    r.names.push(name.to_owned());
+                }
             }
             None => out.push(Reaction {
                 emoji: emoji.to_owned(),
                 count: 1,
                 mine: mine == "1",
+                names: if name.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![name.to_owned()]
+                },
             }),
         }
     }

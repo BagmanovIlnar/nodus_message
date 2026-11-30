@@ -162,6 +162,8 @@ pub struct Reaction {
     pub emoji: String,
     pub count: i64,
     pub mine: bool,
+    /// Кто поставил (по имени, без повторов) — подсказка над чипом.
+    pub names: Vec<String>,
 }
 
 impl Message {

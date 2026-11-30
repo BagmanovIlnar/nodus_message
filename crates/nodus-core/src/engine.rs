@@ -1675,6 +1675,10 @@ impl Core {
     }
 }
 
+/// Офлайн‑участник новой группы: в `deferred_adds` с группой 0 — после создания
+/// группы `finish_group` подставит её id.
+const GROUP_BEING_CREATED: i64 = 0;
+
 /// Собираем KeyPackage для состава: новая группа или добавление в `group`.
 struct PendingGroup {
     name: String,
@@ -2906,6 +2910,8 @@ impl Core {
                 }
                 if p.kps.len() == p.members.len() {
                     if let Err(e) = self.finish_group(p, emit) {
+                        self.deferred_adds
+                            .retain(|(g, ..)| *g != GROUP_BEING_CREATED);
                         emit(EventData::Failed(format!("Группа не собралась: {e}")));
                     }
                 } else {
@@ -4121,14 +4127,9 @@ impl Core {
                 continue;
             }
             let Some(conn_id) = self.conn_for(&aid) else {
-                // В готовую группу можно добавить и офлайн‑участника — добавим,
-                // когда он появится (`run_deferred_adds`); новую группу так не собрать.
-                let Some(group) = group else {
-                    return Err(Error::Invalid(format!(
-                        "«{}» не в сети: группа собирается из тех, кто в сети сейчас",
-                        conv.title
-                    )));
-                };
+                // Офлайн‑участник — добавим, когда появится (`run_deferred_adds`);
+                // новую группу при этом создаём без него (группа 0 до её создания).
+                let group = group.unwrap_or(GROUP_BEING_CREATED);
                 if !self
                     .deferred_adds
                     .iter()
@@ -4146,12 +4147,16 @@ impl Core {
             list.push((id, aid));
         }
         if list.is_empty() {
-            // Все выбранные — офлайн: они в `deferred_adds`, больше делать нечего.
-            return if self.deferred_adds.is_empty() {
-                Err(Error::Invalid("некого добавлять".into()))
-            } else {
-                Ok(())
-            };
+            // Все выбранные — офлайн: в готовую группу им место найдётся позже,
+            // новую же создать не из кого — откладывать нечего.
+            self.deferred_adds
+                .retain(|(g, ..)| *g != GROUP_BEING_CREATED);
+            if !self.deferred_adds.is_empty() && group.is_some() {
+                return Ok(());
+            }
+            return Err(Error::Invalid(
+                "все выбранные не в сети: группа собирается из тех, кто в сети сейчас".into(),
+            ));
         }
         self.pending_group = Some(PendingGroup {
             name,
@@ -4222,6 +4227,12 @@ impl Core {
             }
         };
         self.own_group(&group, &conv);
+        // Офлайн‑участники, отложенные при создании, — теперь в эту группу.
+        for g in self.deferred_adds.iter_mut() {
+            if g.0 == GROUP_BEING_CREATED {
+                g.0 = conv.id;
+            }
+        }
         let credential = self.mls.credential_bytes();
         for (aid, ..) in &kps {
             let _ = self.send_to_aid(

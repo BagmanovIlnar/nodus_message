@@ -1,25 +1,37 @@
 //! Резервная копия профиля (M9): файл базы целиком (он и так шифрован ключом из
 //! ключевницы) и сам этот ключ — одним пакетом под паролем: ключ из пароля
-//! (SHA‑256 по кругу, 200 000 итераций, соль) и ChaCha20‑Poly1305. Так копию
-//! можно увезти на другую машину: там `restore` кладёт базу на место, а ключ —
-//! в ключевницу.
-//! ponytail: без Argon2 (лишняя зависимость) — когда появится, сменить
-//! `derive_key`. С `NODUS-BACKUP2` в копии и папка вложений (файлы и так лежат
-//! шифрованными — ключи в базе); V1 без вложений тоже читается.
+//! (Argon2id, 64 МиБ, 3 прохода, соль) и ChaCha20‑Poly1305. Так копию можно
+//! увезти на другую машину: там `restore` кладёт базу на место, а ключ — в
+//! ключевницу. С `NODUS-BACKUP3` — Argon2id; `NODUS-BACKUP2`/V1 (ключ —
+//! SHA‑256 по кругу, 200 000 итераций) читаются тоже; со второй версии в копии
+//! и папка вложений (файлы и так лежат шифрованными — ключи в базе).
 
+use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use sha2::{Digest, Sha256};
 
 pub const HEADER: &[u8] = b"NODUS-BACKUP1";
 pub const HEADER2: &[u8] = b"NODUS-BACKUP2";
+pub const HEADER3: &[u8] = b"NODUS-BACKUP3";
 const ITERATIONS: u32 = 200_000;
 type Salt = [u8; 16];
 /// Файлы вложений копии: имя в папке `files` → байты (уже шифрованные).
 pub type Files = Vec<(String, Vec<u8>)>;
 
-/// Ключ пакета из пароля и соли.
-pub fn derive_key(passphrase: &str, salt: &Salt) -> [u8; 32] {
+/// Ключ пакета из пароля и соли: Argon2id (64 МиБ, 3 прохода) — медленно
+/// нарочно, по 0,2–0,3 с на машине сборки.
+pub fn derive_key(passphrase: &str, salt: &Salt) -> Result<[u8; 32], String> {
+    let params = Params::new(64 * 1024, 3, 1, Some(32)).map_err(|e| e.to_string())?;
+    let a2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut key = [0u8; 32];
+    a2.hash_password_into(passphrase.as_bytes(), salt, &mut key)
+        .map_err(|e| format!("Argon2id: {e}"))?;
+    Ok(key)
+}
+
+/// Ключ старых копий (V1/V2): SHA‑256 по кругу 200 000 раз — только для чтения.
+fn derive_key_legacy(passphrase: &str, salt: &Salt) -> [u8; 32] {
     let mut h: [u8; 32] = Sha256::digest(salt).into();
     for _ in 0..ITERATIONS {
         let mut hasher = Sha256::new();
@@ -42,7 +54,7 @@ pub fn export(
     let (mut salt, mut nonce) = ([0u8; 16], [0u8; 12]);
     getrandom::fill(&mut salt).map_err(|e| e.to_string())?;
     getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
-    let key = derive_key(passphrase, &salt);
+    let key = derive_key(passphrase, &salt)?;
     let mut plain = db_key.to_vec();
     plain.extend_from_slice(&(db_bytes.len() as u64).to_le_bytes());
     plain.extend_from_slice(db_bytes);
@@ -56,8 +68,8 @@ pub fn export(
     let ct = cipher
         .encrypt(Nonce::from_slice(&nonce), plain.as_ref())
         .map_err(|e| format!("шифрование копии: {e}"))?;
-    let mut out = Vec::with_capacity(HEADER2.len() + 28 + ct.len());
-    out.extend_from_slice(HEADER2);
+    let mut out = Vec::with_capacity(HEADER3.len() + 28 + ct.len());
+    out.extend_from_slice(HEADER3);
     out.extend_from_slice(&salt);
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&ct);
@@ -65,9 +77,11 @@ pub fn export(
 }
 
 /// Разобрать копию: (`ключ базы`, `файл базы`, `вложенные файлы`). Неверный
-/// пароль — ошибка. V1 (без вложений) читается тоже.
+/// пароль — ошибка. V2 и V1 (без вложений) читаются тоже.
 pub fn restore(bytes: &[u8], passphrase: &str) -> Result<([u8; 32], Vec<u8>, Files), String> {
-    let salt_at = if bytes.starts_with(HEADER2) {
+    let salt_at = if bytes.starts_with(HEADER3) {
+        HEADER3.len()
+    } else if bytes.starts_with(HEADER2) {
         HEADER2.len()
     } else if bytes.starts_with(HEADER) {
         HEADER.len()
@@ -83,7 +97,11 @@ pub fn restore(bytes: &[u8], passphrase: &str) -> Result<([u8; 32], Vec<u8>, Fil
     salt.copy_from_slice(&bytes[salt_at..nonce_at]);
     let mut nonce = [0u8; 12];
     nonce.copy_from_slice(&bytes[nonce_at..ct_at]);
-    let key = derive_key(passphrase, &salt);
+    let key = if bytes.starts_with(HEADER3) {
+        derive_key(passphrase, &salt)?
+    } else {
+        derive_key_legacy(passphrase, &salt)
+    };
     let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
     let plain = cipher
         .decrypt(Nonce::from_slice(&nonce), &bytes[ct_at..])
@@ -190,10 +208,15 @@ mod tests {
             ("cd02.bin".to_owned(), vec![]),
         ];
         let file = export(&db_key, &db, &files, "пароль").unwrap();
-        assert_eq!(&file[..HEADER2.len()], HEADER2);
+        assert_eq!(&file[..HEADER3.len()], HEADER3);
         let (key, bytes, got) = restore(&file, "пароль").unwrap();
         assert_eq!((key, bytes.as_slice()), (db_key, db.as_slice()));
-        assert_eq!(got, files, "вложения едут в копии");
+        assert!(got == files, "вложения едут в копии");
+        // V2 (SHA‑256 вместо Argon2id, с вложениями) — читается.
+        let v2 = export_v2(&db_key, &db, &files, "пароль").unwrap();
+        assert_eq!(&v2[..HEADER2.len()], HEADER2);
+        let (key, bytes, got) = restore(&v2, "пароль").unwrap();
+        assert!(key == db_key && bytes == db && got == files, "V2 читается");
         // V1 без вложений — по-прежнему читается.
         let (key, bytes, got) =
             restore(&export_v1(&db_key, &db, "пароль").unwrap(), "пароль").unwrap();
@@ -223,10 +246,40 @@ mod tests {
         getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
         let mut plain = db_key.to_vec();
         plain.extend_from_slice(db_bytes);
-        let ct = ChaCha20Poly1305::new(Key::from_slice(&derive_key(passphrase, &salt)))
+        let ct = ChaCha20Poly1305::new(Key::from_slice(&derive_key_legacy(passphrase, &salt)))
             .encrypt(Nonce::from_slice(&nonce), plain.as_ref())
             .map_err(|e| e.to_string())?;
         let mut out = HEADER.to_vec();
+        out.extend_from_slice(&salt);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    /// Копия второй версии (ключ ‖ u64 длина базы ‖ база ‖ файлы, SHA‑256).
+    fn export_v2(
+        db_key: &[u8; 32],
+        db_bytes: &[u8],
+        files: &[(String, Vec<u8>)],
+        passphrase: &str,
+    ) -> Result<Vec<u8>, String> {
+        use chacha20poly1305::aead::Aead;
+        let (mut salt, mut nonce) = ([0u8; 16], [0u8; 12]);
+        getrandom::fill(&mut salt).map_err(|e| e.to_string())?;
+        getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
+        let mut plain = db_key.to_vec();
+        plain.extend_from_slice(&(db_bytes.len() as u64).to_le_bytes());
+        plain.extend_from_slice(db_bytes);
+        for (name, bytes) in files {
+            plain.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            plain.extend_from_slice(name.as_bytes());
+            plain.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            plain.extend_from_slice(bytes);
+        }
+        let ct = ChaCha20Poly1305::new(Key::from_slice(&derive_key_legacy(passphrase, &salt)))
+            .encrypt(Nonce::from_slice(&nonce), plain.as_ref())
+            .map_err(|e| e.to_string())?;
+        let mut out = HEADER2.to_vec();
         out.extend_from_slice(&salt);
         out.extend_from_slice(&nonce);
         out.extend_from_slice(&ct);
