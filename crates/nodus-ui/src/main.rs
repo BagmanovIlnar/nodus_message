@@ -11,6 +11,7 @@ use iced::futures::{SinkExt, Stream};
 use iced::keyboard::key::Named;
 use iced::widget::{Id, text_editor};
 use iced::{Point, Size, Subscription, Task, keyboard, window};
+use nodus_core::CallState;
 use nodus_core::{
     Attachment, Command, Engine, Event, EventData, FileKind, FileState, Message as CoreMessage,
     OutboxState, Reply, SAVED_ID, SearchHit,
@@ -98,7 +99,14 @@ pub enum Message {
     VoiceTick,
     /// Играть/пауза голосового сообщения.
     VoicePlay(i64),
-    VoiceLoaded(i64, Result<Vec<u8>, String>),
+    VoiceLoaded(i64, LoadedVoice),
+    /// Звонок 1:1 (M8): позвонить, ответить, положить, микрофон.
+    Call,
+    CallAccept,
+    CallHangup,
+    CallToggleMute,
+    /// Кусок медиа с микрофона — движку (`CallMedia`).
+    CallMediaOut(Vec<u8>),
     /// Вложение не скачалось — начать заново.
     FileRetry(i64),
     /// «×» у полосы ответа или правки, а также Esc.
@@ -431,6 +439,8 @@ pub struct App {
     recording: Option<Recording>,
     /// Играющее голосовое — одно на всё окно.
     playing: Option<Playing>,
+    /// Идущий звонок 1:1 (M8).
+    call: Option<CallUi>,
     pub group_dialog: Option<GroupDialog>,
     /// Открытый список участников (чат группы).
     pub group_info: Option<i64>,
@@ -603,6 +613,7 @@ impl App {
             viewer_zoom: 1.0,
             recording: None,
             playing: None,
+            call: None,
             group_dialog: args.group.then(GroupDialog::default),
             group_info: None,
             members: Default::default(),
@@ -1612,6 +1623,45 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 }
                 return call(&app.engine, Command::GetInvite);
             }
+            EventData::Call {
+                call,
+                conversation_id,
+                state,
+            } => {
+                trace(format!("звонок {call}: {state:?}"));
+                if state == CallState::Ended {
+                    app.call = None;
+                } else {
+                    let since = app
+                        .call
+                        .as_ref()
+                        .filter(|c| c.call == call && c.state == state)
+                        .map_or(Instant::now(), |c| c.since);
+                    let player = if state == CallState::Active {
+                        Some(audio::StreamPlayer::new().unwrap_or_else(|e| panic!("динамик: {e}")))
+                    } else {
+                        None
+                    };
+                    app.call = Some(CallUi {
+                        call,
+                        conversation_id,
+                        state,
+                        since,
+                        muted: false,
+                        player,
+                    });
+                }
+            }
+            EventData::Media { call, data } => {
+                if let Some(c) = app
+                    .call
+                    .as_ref()
+                    .filter(|c| c.call == call && c.state == CallState::Active)
+                    && let Some(player) = &c.player
+                {
+                    player.push(&data);
+                }
+            }
             EventData::Relay { connected, address } => {
                 trace(format!("релей: {connected} {address}"));
                 app.relay = (!address.is_empty()).then_some((connected, address));
@@ -2056,6 +2106,43 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 Message::VoiceLoaded(id, bytes)
             });
         }
+        Message::Call => {
+            let conversation_id = app.chats[app.selected].id;
+            return call(&app.engine, Command::Call { conversation_id });
+        }
+        Message::CallAccept => {
+            let Some(c) = &app.call else {
+                return Task::none();
+            };
+            let conversation_id = c.conversation_id;
+            return call(&app.engine, Command::CallAccept { conversation_id });
+        }
+        Message::CallHangup => {
+            let Some(c) = &app.call else {
+                return Task::none();
+            };
+            let conversation_id = c.conversation_id;
+            return call(&app.engine, Command::CallHangup { conversation_id });
+        }
+        Message::CallToggleMute => {
+            if let Some(c) = app.call.as_mut() {
+                c.muted = !c.muted;
+            }
+        }
+        Message::CallMediaOut(chunk) => {
+            if let Some(c) = &app.call
+                && !c.muted
+            {
+                let call_id = c.call;
+                return call(
+                    &app.engine,
+                    Command::CallMedia {
+                        call: call_id,
+                        data: chunk,
+                    },
+                );
+            }
+        }
         Message::VoiceLoaded(id, result) => match result.and_then(|b| audio::Playing::start(&b)) {
             Ok(handle) => app.playing = Some(Playing { id, handle }),
             Err(e) => app.banner = Some(format!("Голосовое не воспроизводится: {e}")),
@@ -2194,6 +2281,9 @@ pub struct Viewer {
     pub caption: String,
 }
 
+/// Байты голосового файла или ошибка.
+type LoadedVoice = Result<Vec<u8>, String>;
+
 /// Идущая запись голосового: с какого момента и захват микрофона.
 struct Recording {
     started: Instant,
@@ -2204,6 +2294,16 @@ struct Recording {
 struct Playing {
     id: i64,
     handle: audio::Playing,
+}
+
+/// Звонок 1:1 (M8): состояние, с какого момента, микрофон и воспроизведение.
+struct CallUi {
+    call: i64,
+    conversation_id: i64,
+    state: CallState,
+    since: Instant,
+    muted: bool,
+    player: Option<audio::StreamPlayer>,
 }
 
 /// Запись закончена: короче полсекунды — не сообщение; иначе файл `.nvoice`
@@ -2416,6 +2516,17 @@ fn subscription(app: &App) -> Subscription<Message> {
     // Запись и воспроизведение голосовых — таймер чаще (M7).
     if app.recording.is_some() || app.playing.is_some() {
         subs.push(iced::time::every(Duration::from_millis(250)).map(|_| Message::VoiceTick));
+    }
+    // Разговор идёт и микрофон включён — поток с микрофона движку (M8).
+    if app
+        .call
+        .as_ref()
+        .is_some_and(|c| c.state == CallState::Active && !c.muted)
+    {
+        subs.push(
+            Subscription::run_with("nodus-call-mic", |_: &&str| audio::mic_chunks())
+                .map(Message::CallMediaOut),
+        );
     }
     Subscription::batch(subs)
 }

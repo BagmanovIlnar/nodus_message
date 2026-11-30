@@ -3043,3 +3043,91 @@ fn voice_file_carries_kind_and_duration() {
     }
     let _ = cb;
 }
+
+/// Звонок 1:1 (M8): предложение и ответ — внутри MLS (ключ медиа тоже), кадры
+/// медиа — по тому же соединению шифром с этим ключом; трубка с любой стороны
+/// заканчивает звонок у обоих.
+#[test]
+fn call_goes_through_mls_signalling_and_encrypted_media() {
+    let dir = fresh_dir("call");
+    let (a, b) = (open_in(&dir, "a.db", 1), open_in(&dir, "b.db", 2));
+    let (mut ea, mut eb) = (a.subscribe(), b.subscribe());
+    names(&a, &b);
+    let url = invite(&b).0;
+    a.call_blocking(Command::Connect { target: url }).unwrap();
+    let (ca, cb) = (secured(&mut ea), secured(&mut eb));
+    a.call_blocking(Command::Call {
+        conversation_id: ca.id,
+    })
+    .unwrap();
+    let EventData::Call { call: call_a, .. } =
+        wait_until(&mut ea, |d| matches!(d, EventData::Call { .. }))
+    else {
+        unreachable!()
+    };
+    let EventData::Call { call: call_b, .. } =
+        wait_until(&mut eb, |d| matches!(d, EventData::Call { .. }))
+    else {
+        unreachable!()
+    };
+    assert_eq!(call_a, call_b, "номер звонка один у обоих");
+    // Второй звонок поверх идущего — нельзя.
+    assert!(
+        b.call_blocking(Command::Call {
+            conversation_id: cb.id
+        })
+        .is_err()
+    );
+    b.call_blocking(Command::CallAccept {
+        conversation_id: cb.id,
+    })
+    .unwrap();
+    for (rx, id) in [(&mut eb, cb.id), (&mut ea, ca.id)] {
+        assert!(matches!(
+            wait_until(rx, |d| matches!(d, EventData::Call { state: CallState::Active, .. })),
+            EventData::Call { call, conversation_id, state: CallState::Active }
+                if call == call_a && conversation_id == id
+        ));
+    }
+    // Медиа туда и обратно: байты те же (расшифровано на том конце).
+    for i in 0..3u8 {
+        a.call_blocking(Command::CallMedia {
+            call: call_a,
+            data: vec![i; 320],
+        })
+        .unwrap();
+    }
+    for i in 0..3u8 {
+        assert!(matches!(
+            wait_until(&mut eb, |d| matches!(d, EventData::Media { .. })),
+            EventData::Media { call, data } if call == call_b && data == vec![i; 320]
+        ));
+    }
+    b.call_blocking(Command::CallMedia {
+        call: call_b,
+        data: vec![9; 320],
+    })
+    .unwrap();
+    assert!(matches!(
+        wait_until(&mut ea, |d| matches!(d, EventData::Media { .. })),
+        EventData::Media { call, data } if call == call_a && data == vec![9; 320]
+    ));
+    // Боб положил — у обоих «закончился»; после звонка трубку не положить.
+    b.call_blocking(Command::CallHangup {
+        conversation_id: cb.id,
+    })
+    .unwrap();
+    for (rx, id) in [(&mut ea, ca.id), (&mut eb, cb.id)] {
+        assert!(matches!(
+            wait_until(rx, |d| matches!(d, EventData::Call { state: CallState::Ended, .. })),
+            EventData::Call { call, conversation_id, state: CallState::Ended }
+                if call == call_a && conversation_id == id
+        ));
+    }
+    assert!(
+        b.call_blocking(Command::CallHangup {
+            conversation_id: cb.id
+        })
+        .is_err()
+    );
+}

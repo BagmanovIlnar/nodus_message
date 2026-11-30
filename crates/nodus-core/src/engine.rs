@@ -13,7 +13,8 @@ use std::path::PathBuf;
 
 use crate::mls::{App, Mls};
 use crate::model::{
-    Attachment, ContactInfo, Conversation, FileKind, FileState, Member, Message, OutboxState, Trust,
+    Attachment, CallState, ContactInfo, Conversation, FileKind, FileState, Member, Message,
+    OutboxState, Trust,
 };
 use crate::net::Stream;
 use crate::net::{self, Frame};
@@ -231,6 +232,22 @@ pub enum Command {
     Typing {
         conversation_id: i64,
     },
+    /// Позвонить 1:1 (M8): собеседник должен быть в сети.
+    Call {
+        conversation_id: i64,
+    },
+    CallAccept {
+        conversation_id: i64,
+    },
+    /// Положить трубку или отклонить.
+    CallHangup {
+        conversation_id: i64,
+    },
+    /// Кадр медиа звонка (µ-law, 20 мс) — собеседнику.
+    CallMedia {
+        call: i64,
+        data: Vec<u8>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -288,6 +305,18 @@ pub enum EventData {
     Relay {
         connected: bool,
         address: String,
+    },
+    /// Звонок 1:1 (M8): состояние звонка в чате.
+    Call {
+        /// Номер звонка — для `CallMedia`.
+        call: i64,
+        conversation_id: i64,
+        state: CallState,
+    },
+    /// Медиа звонка от собеседника (расшифровано) — интерфейсу на воспроизведение.
+    Media {
+        call: i64,
+        data: Vec<u8>,
     },
     /// Слушаем входящие по `address` (порт из настроек или `StartListening`).
     Listening(String),
@@ -533,6 +562,7 @@ fn run(
         relay_addr: None,
         relay: None,
         relay_gen: 0,
+        calls: HashMap::new(),
         relay_dialing: false,
         relay_retry: None,
         relay_fails: 0,
@@ -988,6 +1018,22 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
             c.reconnect(conversation_id, emit)?;
             Reply::Ok
         }
+        Command::Call { conversation_id } => {
+            c.call(conversation_id, emit)?;
+            Reply::Ok
+        }
+        Command::CallAccept { conversation_id } => {
+            c.call_accept(conversation_id, emit)?;
+            Reply::Ok
+        }
+        Command::CallHangup { conversation_id } => {
+            c.call_hangup(conversation_id, emit)?;
+            Reply::Ok
+        }
+        Command::CallMedia { call, data } => {
+            c.call_media(call, data);
+            Reply::Ok
+        }
         Command::MarkRead { conversation_id } => {
             let conv = storage::mark_read(&conn, conversation_id)?;
             if conv.kind.is_group() {
@@ -1129,6 +1175,8 @@ struct Core {
     relay_addr: Option<String>,
     relay: Option<RelayState>,
     relay_gen: u64,
+    /// Звонки 1:1 (M8): номер → состояние; медиа — по соединению чата.
+    calls: HashMap<i64, Call>,
     /// Подключение в полёте — повторно не звоним.
     relay_dialing: bool,
     /// Не вышло подключиться — следующая попытка не раньше; счётчик — для паузы.
@@ -1161,6 +1209,245 @@ fn file_kind(kind: u8) -> FileKind {
         1 => FileKind::Image,
         2 => FileKind::Voice,
         _ => FileKind::Doc,
+    }
+}
+
+/// Звонок 1:1 (M8): ключ медиа из `CallOffer` внутри MLS, исходящий ли, с какого
+/// момента и следующий номер кадра.
+struct Call {
+    conv: i64,
+    peer: Vec<u8>,
+    key: [u8; 32],
+    state: CallState,
+    since: Instant,
+    seq: u32,
+}
+
+/// Звонок без ответа дольше этого — кладём трубку.
+const CALL_RING_TIMEOUT: Duration = Duration::from_secs(60);
+
+impl Core {
+    /// Позвонить: ключ медиа — внутри MLS; кадры медиа — по соединению чата.
+    fn call(&mut self, conversation_id: i64, emit: &mut impl FnMut(EventData)) -> Result<()> {
+        let conv = storage::conversation(&self.conn, conversation_id)?
+            .filter(|c| c.is_secured() && !c.kind.is_group())
+            .ok_or_else(|| Error::Invalid("Звонить можно в личном защищённом чате".into()))?;
+        if self.calls.values().any(|c| c.state != CallState::Ended) {
+            return Err(Error::Invalid("Разговор уже идёт".into()));
+        }
+        let peer = conv
+            .peer_aid
+            .clone()
+            .ok_or_else(|| Error::Invalid("нет собеседника".into()))?;
+        if self.conn_for(&peer).is_none() {
+            return Err(Error::Invalid("Собеседник не в сети".into()));
+        }
+        let id = self.now();
+        let mut key = [0u8; 32];
+        getrandom::fill(&mut key).map_err(|e| Error::Invalid(e.to_string()))?;
+        let group = GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default());
+        let offer = self.mls.encrypt(
+            &group,
+            &App::CallOffer {
+                id,
+                key: key.to_vec(),
+            },
+        )?;
+        self.send_to_aid(&peer, Frame::Mls(offer))?;
+        self.calls.insert(
+            id,
+            Call {
+                conv: conversation_id,
+                peer,
+                key,
+                state: CallState::Outgoing,
+                since: Instant::now(),
+                seq: 0,
+            },
+        );
+        emit(EventData::Call {
+            call: id,
+            conversation_id,
+            state: CallState::Outgoing,
+        });
+        Ok(())
+    }
+
+    fn call_accept(
+        &mut self,
+        conversation_id: i64,
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<()> {
+        let id = self.call_id(conversation_id, CallState::Ringing)?;
+        let conv = storage::conversation(&self.conn, conversation_id)?
+            .ok_or_else(|| Error::NotFound(format!("чат {conversation_id}")))?;
+        let group = GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default());
+        let answer = self.mls.encrypt(&group, &App::CallAnswer { id })?;
+        self.send_to_aid(&self.calls[&id].peer.clone(), Frame::Mls(answer))?;
+        let call = self.calls.get_mut(&id).expect("есть");
+        (call.state, call.since, call.seq) = (CallState::Active, Instant::now(), 0);
+        emit(EventData::Call {
+            call: id,
+            conversation_id,
+            state: CallState::Active,
+        });
+        Ok(())
+    }
+
+    fn call_hangup(
+        &mut self,
+        conversation_id: i64,
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<()> {
+        let id = self
+            .calls
+            .iter()
+            .find(|(_, c)| c.conv == conversation_id && c.state != CallState::Ended)
+            .map(|(id, _)| *id)
+            .ok_or_else(|| Error::Invalid("звонка нет".into()))?;
+        self.call_end(id, true, emit);
+        Ok(())
+    }
+
+    /// Кадр медиа собеседнику: шифр ключом звонка, nonce = номер ‖ seq.
+    fn call_media(&mut self, call: i64, data: Vec<u8>) {
+        let Some(c) = self
+            .calls
+            .get_mut(&call)
+            .filter(|c| c.state == CallState::Active)
+        else {
+            return;
+        };
+        let seq = c.seq;
+        c.seq = c.seq.wrapping_add(1);
+        let mut nonce = [0u8; 12];
+        nonce[..8].copy_from_slice(&call.to_be_bytes());
+        nonce[8..].copy_from_slice(&seq.to_be_bytes());
+        let mut body = data;
+        let tag = match ChaCha20Poly1305::new(Key::from_slice(&c.key)).encrypt_in_place_detached(
+            Nonce::from_slice(&nonce),
+            b"",
+            &mut body,
+        ) {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        body.extend_from_slice(&tag);
+        let peer = c.peer.clone();
+        let _ = self.send_to_aid(
+            &peer,
+            Frame::Media {
+                call,
+                seq,
+                data: body,
+            },
+        );
+    }
+
+    /// Звонок чата в нужном состоянии.
+    fn call_id(&self, conversation_id: i64, state: CallState) -> Result<i64> {
+        self.calls
+            .iter()
+            .find(|(_, c)| c.conv == conversation_id && c.state == state)
+            .map(|(id, _)| *id)
+            .ok_or_else(|| Error::Invalid("звонка нет".into()))
+    }
+
+    /// Конец звонка: `tell` — отправить `CallEnd` собеседнику (мы положили).
+    fn call_end(&mut self, id: i64, tell: bool, emit: &mut impl FnMut(EventData)) {
+        let Some(c) = self.calls.get_mut(&id) else {
+            return;
+        };
+        let (conv, peer) = (c.conv, c.peer.clone());
+        c.state = CallState::Ended;
+        if tell && let Ok(Some(conversation)) = storage::conversation(&self.conn, conv) {
+            let group = GroupId::from_slice(conversation.group_id.as_deref().unwrap_or_default());
+            if let Ok(end) = self.mls.encrypt(&group, &App::CallEnd { id }) {
+                let _ = self.send_to_aid(&peer, Frame::Mls(end));
+            }
+        }
+        self.calls.remove(&id);
+        emit(EventData::Call {
+            call: id,
+            conversation_id: conv,
+            state: CallState::Ended,
+        });
+    }
+
+    /// `CallOffer` от собеседника: заняты — отказ, иначе звоним.
+    fn call_offered(
+        &mut self,
+        id: i64,
+        key: Vec<u8>,
+        conv: &Conversation,
+        from: &[u8],
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<()> {
+        let busy = self.calls.values().any(|c| c.state != CallState::Ended);
+        let key: [u8; 32] = key
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Invalid("ключ звонка не 32 байта".into()))?;
+        if busy || !conv.peer_aid.as_deref().is_some_and(|a| a == from) {
+            let group = GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default());
+            let end = self.mls.encrypt(&group, &App::CallEnd { id })?;
+            self.send_to_aid(from, Frame::Mls(end))?;
+            return Ok(());
+        }
+        self.calls.insert(
+            id,
+            Call {
+                conv: conv.id,
+                peer: from.to_vec(),
+                key,
+                state: CallState::Ringing,
+                since: Instant::now(),
+                seq: 0,
+            },
+        );
+        emit(EventData::Call {
+            call: id,
+            conversation_id: conv.id,
+            state: CallState::Ringing,
+        });
+        Ok(())
+    }
+
+    /// Кадр медиа от собеседника: расшифровали — интерфейсу, иначе тихо.
+    fn call_frame(
+        &mut self,
+        call: i64,
+        seq: u32,
+        data: Vec<u8>,
+        from: &[u8],
+        emit: &mut impl FnMut(EventData),
+    ) {
+        let Some(c) = self
+            .calls
+            .get(&call)
+            .filter(|c| c.state == CallState::Active && c.peer == from)
+        else {
+            return;
+        };
+        let mut nonce = [0u8; 12];
+        nonce[..8].copy_from_slice(&call.to_be_bytes());
+        nonce[8..].copy_from_slice(&seq.to_be_bytes());
+        let key = c.key;
+        let mut body = data;
+        let tag = body.split_off(body.len().saturating_sub(16));
+        if ChaCha20Poly1305::new(Key::from_slice(&key))
+            .decrypt_in_place_detached(
+                Nonce::from_slice(&nonce),
+                b"",
+                &mut body,
+                GenericArray::from_slice(&tag),
+            )
+            .is_err()
+        {
+            trace("звонок: кадр медиа не разобран");
+            return;
+        }
+        emit(EventData::Media { call, data: body });
     }
 }
 
@@ -1977,6 +2264,32 @@ impl Core {
                     emit(EventData::ConversationUpdated(conv.clone()));
                 }
             }
+            App::CallOffer { id, key } => {
+                // Звонки — только личные (в группе предложения игнорируем).
+                if !group_chat {
+                    self.call_offered(id, key, &conv, &from, emit)?;
+                }
+            }
+            App::CallAnswer { id } => {
+                if !group_chat
+                    && let Some(c) = self
+                        .calls
+                        .get_mut(&id)
+                        .filter(|c| c.state == CallState::Outgoing)
+                {
+                    (c.state, c.since, c.seq) = (CallState::Active, Instant::now(), 0);
+                    emit(EventData::Call {
+                        call: id,
+                        conversation_id: conv.id,
+                        state: CallState::Active,
+                    });
+                }
+            }
+            App::CallEnd { id } => {
+                if !group_chat && self.calls.contains_key(&id) {
+                    self.call_end(id, false, emit);
+                }
+            }
             App::Ack { id } => {
                 if !group_chat && !self.hit("ack:received") {
                     self.acked(id, emit)?;
@@ -2080,6 +2393,7 @@ impl Core {
             Frame::Resumed { .. } => ("frame:Resumed", String::new()),
             Frame::Welcome(_) => ("frame:Welcome", String::new()),
             Frame::Mls(_) => ("frame:Mls", String::new()),
+            Frame::Media { .. } => ("frame:Media", String::new()),
             Frame::FileAsk { offset, .. } => ("frame:FileAsk", format!(" (offset = {offset})")),
             Frame::FileData {
                 id: _,
@@ -2446,6 +2760,11 @@ impl Core {
                     conv.title
                 )));
             }
+            Frame::Media { call, seq, data } => {
+                if let Some(peer) = self.conns[&conn_id].peer.clone() {
+                    self.call_frame(call, seq, data, &peer, emit);
+                }
+            }
             Frame::GroupTyping { group } => {
                 // «Печатает…» в группе: от участника по его проверенному соединению.
                 let sender = self
@@ -2677,6 +2996,17 @@ impl Core {
             });
             if !online {
                 self.online(&conv, false, emit);
+                // Звонок по этому соединению — тоже конец (M8): медиа идти некуда.
+                let peer = conn.peer.clone().unwrap_or_default();
+                let lost: Vec<i64> = self
+                    .calls
+                    .iter()
+                    .filter(|(_, c)| c.peer == peer)
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in lost {
+                    self.call_end(id, false, emit);
+                }
             }
         }
     }
@@ -3330,6 +3660,19 @@ impl Core {
                 "соединение {id}: рукопожатие не завершилось за 15 с"
             ));
             self.closed(id, emit);
+        }
+        // Звонок без ответа дольше минуты — кладём трубку.
+        let unanswered: Vec<i64> = self
+            .calls
+            .iter()
+            .filter(|(_, c)| {
+                matches!(c.state, CallState::Outgoing | CallState::Ringing)
+                    && c.since.elapsed() > CALL_RING_TIMEOUT
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in unanswered {
+            self.call_end(id, true, emit);
         }
         // Прямые соединения без кадров дольше 30 с — Ping внутри MLS; без Pong 90 с — мертво.
         let (mut probe, mut dead) = (Vec::new(), Vec::new());

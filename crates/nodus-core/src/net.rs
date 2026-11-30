@@ -72,6 +72,13 @@ pub(crate) enum Frame {
     },
     Welcome(Vec<u8>),
     Mls(Vec<u8>),
+    /// Медиа звонка (M8): µ-law 16 кГц, 20 мс, шифровано ключом из `CallOffer`
+    /// (nonce = номер звонка + `seq`); принимается только при активном звонке.
+    Media {
+        call: i64,
+        seq: u32,
+        data: Vec<u8>,
+    },
     /// «Дай окно шифротекста твоего сообщения `id` с байта `offset`» — не больше
     /// FILE_WINDOW (engine.rs). Скачивает тот, кому файл нужен.
     FileAsk {

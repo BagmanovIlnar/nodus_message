@@ -116,3 +116,70 @@ impl Playing {
         self.player.empty()
     }
 }
+
+/// Поток с микрофона для звонка: µ-law 16 кГц кусками по 20 мс; заканчивается,
+/// когда получатель (подписка) исчезает.
+pub fn mic_chunks() -> iced::futures::channel::mpsc::UnboundedReceiver<Vec<u8>> {
+    let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+    std::thread::Builder::new()
+        .name("nodus-call-mic".into())
+        .spawn(move || {
+            let mic = match MicrophoneBuilder::new()
+                .default_device()
+                .map_err(|e| e.to_string())
+                .and_then(|b| b.default_config().map_err(|e| e.to_string()))
+                .and_then(|b| b.open_stream().map_err(|e| e.to_string()))
+            {
+                Ok(mic) => mic,
+                Err(_) => return,
+            };
+            let cfg = mic.config();
+            let (rate, channels) = (cfg.sample_rate.get(), cfg.channel_count.get());
+            let chunk = (rate as usize * channels as usize / 50).max(1);
+            let mut raw = Vec::with_capacity(chunk * 2);
+            for s in mic {
+                raw.push(s);
+                if raw.len() >= chunk {
+                    let pcm = voice::to_mono(&raw, channels);
+                    let pcm = voice::resample(&pcm, rate, voice::RATE);
+                    let ulaw: Vec<u8> = pcm.iter().map(|&x| voice::linear_to_ulaw(x)).collect();
+                    raw.clear();
+                    if tx.unbounded_send(ulaw).is_err() {
+                        return;
+                    }
+                }
+            }
+        })
+        .expect("не удалось запустить поток микрофона");
+    rx
+}
+
+/// Воспроизведение звонка: куски складываются в очередь подряд.
+pub struct StreamPlayer {
+    _sink: rodio::MixerDeviceSink,
+    player: Player,
+}
+
+impl StreamPlayer {
+    pub fn new() -> Result<Self, String> {
+        let sink = DeviceSinkBuilder::open_default_sink().map_err(|e| format!("Динамик: {e}"))?;
+        let player = Player::connect_new(sink.mixer());
+        Ok(Self {
+            _sink: sink,
+            player,
+        })
+    }
+
+    pub fn push(&self, ulaw: &[u8]) {
+        let pcm: Vec<f32> = ulaw
+            .iter()
+            .map(|&u| voice::ulaw_to_linear(u) as f32 / 32768.0)
+            .collect();
+        let buffer = SamplesBuffer::new(
+            NonZeroU16::new(1).expect("1 ≠ 0"),
+            NonZeroU32::new(voice::RATE).expect("RATE ≠ 0"),
+            pcm,
+        );
+        self.player.append(buffer);
+    }
+}

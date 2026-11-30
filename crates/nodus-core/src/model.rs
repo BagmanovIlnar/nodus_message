@@ -85,6 +85,19 @@ pub struct Attachment {
     pub duration_ms: Option<u32>,
 }
 
+/// Состояние звонка 1:1 (M8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CallState {
+    /// Мы позвонили, ждём ответа.
+    Outgoing,
+    /// Нам звонят.
+    Ringing,
+    /// Разговор.
+    Active,
+    /// Закончился (с любой стороны).
+    Ended,
+}
+
 /// Где вложение: качается по окнам, готово или не получилось.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FileState {

@@ -1,5 +1,6 @@
 //! Вид: раскладка «как в Telegram Desktop» (план, раздел 5).
 
+use crate::CallUi;
 use crate::Thumb;
 use crate::demo::{self, Chat, groups_with};
 use crate::theme::{self, Palette};
@@ -16,6 +17,7 @@ use iced::{
     Alignment, Background, Border, Color, ContentFit, Element, Length, Padding, Shadow, Vector,
     keyboard,
 };
+use nodus_core::CallState;
 use nodus_core::Trust;
 use nodus_core::voice;
 use nodus_core::{Attachment, FileKind, FileState, Message as Msg, MsgState, SAVED_ID, SearchHit};
@@ -42,6 +44,7 @@ icons!(
     IMAGE => "image.svg",
     MENU => "menu.svg",
     MICROPHONE => "microphone.svg",
+    PHONE => "phone.svg",
     MOON => "moon.svg",
     PAUSE => "player-pause.svg",
     PLAY => "player-play.svg",
@@ -1503,6 +1506,9 @@ fn chat_column<'a>(app: &'a App, narrow: bool) -> El<'a> {
     let p = app.palette();
     let mut c = column![].width(Length::Fill).height(Length::Fill);
     c = c.push(chat_header(app, narrow)).push(divider(p));
+    if let Some(call) = &app.call {
+        c = c.push(call_bar(call, p)).push(divider(p));
+    }
     if let Some(text) = &app.banner {
         c = c.push(banner(text, p)).push(divider(p));
     }
@@ -1594,6 +1600,12 @@ fn chat_header<'a>(app: &'a App, narrow: bool) -> El<'a> {
     row![
         left,
         who,
+        // Звонок 1:1 (M8) — только в личном защищённом чате.
+        if contact {
+            icon_button(PHONE, p, Message::Call)
+        } else {
+            text("").size(13.0).into()
+        },
         icon_button(SEARCH, p, Message::FindToggle),
         icon_button(ELLIPSIS, p, Message::OpenContact),
     ]
@@ -1608,6 +1620,71 @@ fn dot(color: Color) -> El<'static> {
     container(space::horizontal().width(7.0).height(7.0))
         .style(move |_| theme::surface(color, 3.5))
         .into()
+}
+
+/// Полоса звонка (M8): входящий — «Принять»/«Отклонить», исходящий — таймер и
+/// «Завершить», разговор — таймер, микрофон, «Завершить».
+fn call_bar(call: &CallUi, p: Palette) -> El<'static> {
+    let elapsed = voice::clock(call.since.elapsed().as_millis() as u32);
+    let title = match call.state {
+        CallState::Ringing => "Входящий звонок",
+        CallState::Outgoing => "Звонок…",
+        CallState::Active => "Разговор",
+        CallState::Ended => "",
+    };
+    let label: El<'static> = row![
+        icon(PHONE, p.window_bold_fg, 18.0),
+        text(title)
+            .font(theme::SEMIBOLD)
+            .size(13.0)
+            .color(p.window_bold_fg),
+        text(elapsed).size(13.0).color(p.window_bold_fg),
+    ]
+    .spacing(8.0)
+    .align_y(Alignment::Center)
+    .into();
+    let action = |label: &'static str, msg| {
+        button(text(label).size(13.0).color(p.window_bold_fg))
+            .padding([6.0, 10.0])
+            .style(move |_, _| button::Style {
+                text_color: p.window_bold_fg,
+                background: Some(Background::Color(p.accent.scale_alpha(0.25))),
+                border: Border::default().rounded(8.0),
+                shadow: Shadow::default(),
+                snap: false,
+            })
+            .on_press(msg)
+    };
+    let buttons: El<'static> = match call.state {
+        CallState::Ringing => row![
+            action("Принять", Message::CallAccept),
+            action("Отклонить", Message::CallHangup),
+        ]
+        .spacing(6.0)
+        .into(),
+        CallState::Active => row![
+            action(
+                if call.muted {
+                    "Вкл. микрофон"
+                } else {
+                    "Выкл. микрофон"
+                },
+                Message::CallToggleMute,
+            ),
+            action("Завершить", Message::CallHangup),
+        ]
+        .spacing(6.0)
+        .into(),
+        _ => action("Завершить", Message::CallHangup).into(),
+    };
+    container(
+        row![label, space::horizontal(), buttons]
+            .align_y(Alignment::Center)
+            .padding(pad(8.0, 12.0, 8.0, 14.0)),
+    )
+    .width(Length::Fill)
+    .style(move |_| theme::surface(p.accent_bg, 0.0))
+    .into()
 }
 
 /// Полоса закреплённого сообщения под шапкой: клик — перейти, «×» — открепить.
