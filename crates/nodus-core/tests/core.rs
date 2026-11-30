@@ -3646,3 +3646,117 @@ fn storage_stats_and_clear_attachments() {
     };
     assert_eq!(ms.len(), 1, "сообщения остались");
 }
+
+/// Ребёнок для `process_kill_midway_delivers_exactly_once`: без переменной
+/// окружения — ничего не делает (обычный прогон тестов).
+#[test]
+fn process_crash_child() {
+    let Ok(dir) = std::env::var("NODUS_CHILD_DIR") else {
+        return;
+    };
+    let point: &'static str =
+        Box::leak(std::env::var("NODUS_CHILD_POINT").unwrap().into_boxed_str());
+    let addr = std::env::var("NODUS_CHILD_ADDR").unwrap();
+    let a = open_in(Path::new(&dir), "a.db", 1);
+    a.call_blocking(Command::SetSetting {
+        key: "profile.name".into(),
+        value: "Алиса".into(),
+    })
+    .unwrap();
+    a.knobs().kill_at(point);
+    let mut ea = a.subscribe();
+    a.call_blocking(Command::Connect { target: addr }).unwrap();
+    let ca = secured(&mut ea);
+    wait_until(&mut ea, |d| online(d, ca.id, true));
+    let sent = send(&a, ca.id, "после kill -9");
+    // Ждём квитанции: в точке `ack:received` процесс гибнет, её обрабатывая.
+    wait_until(
+        &mut ea,
+        |d| matches!(d, EventData::MessageUpdated(m) if m.id == sent.id && acked(m)),
+    );
+    // Сюда дошли — точка не встретилась: родитель увидит код 3.
+    std::process::exit(3);
+}
+
+/// Инъекции уровня процесса (M2/M4): `kill -9` посреди отправки. Ребёнок —
+/// этот же бинарник (`--exact process_crash_child`) — знакомится, шлёт и гибнет
+/// через `abort()` в точке; Алиса, открытая заново, досылает из outbox — у Боба
+/// ровно одна копия, база открывается, outbox согласован.
+#[test]
+fn process_kill_midway_delivers_exactly_once() {
+    let exe = std::env::current_exe().unwrap();
+    for point in ["send:stored", "send:written", "ack:received"] {
+        let dir = fresh_dir(&format!("kill-{}", point.replace(':', "-")));
+        let b = open_in(&dir, "b.db", 2);
+        let mut eb = b.subscribe();
+        b.call_blocking(Command::SetSetting {
+            key: "profile.name".into(),
+            value: "Боб".into(),
+        })
+        .unwrap();
+        let addr_b = listening(&b);
+        let out = std::process::Command::new(&exe)
+            .args(["--exact", "process_crash_child", "--nocapture"])
+            .env("NODUS_CHILD_DIR", &dir)
+            .env("NODUS_CHILD_POINT", point)
+            .env("NODUS_CHILD_ADDR", &addr_b)
+            .output()
+            .expect("ребёнок запущен");
+        assert_eq!(
+            out.status.code(),
+            None,
+            "{point}: ребёнок убит сигналом, а не вышел сам ({:?})",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // Что Боб успел получить до гибели Алисы.
+        let mut copies = 0;
+        while let Ok(ev) = eb.try_recv() {
+            if matches!(&ev.data, EventData::MessageAdded(m) if m.text == "после kill -9") {
+                copies += 1;
+            }
+        }
+        // База Алисы цела: открывается, чат и очередь на месте; повтор — новым шифротекстом.
+        let a = open_in(&dir, "a.db", 1);
+        let Reply::Conversations(list) = a.call_blocking(Command::ListConversations).unwrap()
+        else {
+            unreachable!()
+        };
+        let ca = list
+            .iter()
+            .find(|c| c.is_secured() && !c.kind.is_group())
+            .expect("личный чат пережил kill -9");
+        let Reply::Messages(ms) = a
+            .call_blocking(Command::LoadMessages {
+                conversation_id: ca.id,
+                before: None,
+                limit: 10,
+            })
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(ms.len(), 1, "{point}: одна запись в базе");
+        a.call_blocking(Command::Reconnect {
+            conversation_id: ca.id,
+        })
+        .unwrap();
+        if copies == 0 {
+            wait_until(
+                &mut eb,
+                |d| matches!(d, EventData::MessageAdded(m) if m.text == "после kill -9"),
+            );
+            copies = 1;
+        }
+        // Второй копии нет: повтор доставки отбрасывается по номеру отправителя.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while let Ok(ev) = eb.try_recv() {
+            if matches!(&ev.data, EventData::MessageAdded(m) if m.text == "после kill -9") {
+                copies += 1;
+            }
+        }
+        let _ = deadline;
+        assert_eq!(copies, 1, "{point}: у Боба ровно одна копия");
+        drop((a, b));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

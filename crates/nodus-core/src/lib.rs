@@ -40,6 +40,8 @@ pub mod testing {
 
     pub struct Knobs {
         pub(crate) crash_at: Mutex<Option<&'static str>>,
+        /// Точка, в которой процесс убивают (`Knobs::kill_at`).
+        kill_at: Mutex<Option<&'static str>>,
         pub(crate) skip: Mutex<Vec<&'static str>>,
         held: Mutex<Vec<&'static str>>,
         pub(crate) ack_timeout_ms: AtomicI64,
@@ -50,6 +52,7 @@ pub mod testing {
         pub(crate) fn new() -> Self {
             Self {
                 crash_at: Mutex::new(None),
+                kill_at: Mutex::new(None),
                 skip: Mutex::new(Vec::new()),
                 held: Mutex::new(Vec::new()),
                 ack_timeout_ms: AtomicI64::new(10_000),
@@ -62,6 +65,13 @@ pub mod testing {
         /// теряются, незакоммиченное откатывается, база остаётся.
         pub fn crash_at(&self, point: &'static str) {
             *self.crash_at.lock().unwrap() = Some(point);
+        }
+
+        /// Как [`Knobs::crash_at`], но процесс гибнет на месте (`abort()`, SIGABRT):
+        /// честный `kill -9` для инъекций уровня процесса — без очистки, без
+        /// закрытых сокетов, с тем, что успело попасть в базу.
+        pub fn kill_at(&self, point: &'static str) {
+            *self.kill_at.lock().unwrap() = Some(point);
         }
 
         /// Шаг в этой точке пропускается, пока его не разрешат [`Knobs::allow`]:
@@ -101,6 +111,18 @@ pub mod testing {
         /// Точка сбоя пройдена: паника, если она назначена; иначе `true`, если
         /// шаг в ней пропускают.
         pub(crate) fn hit(&self, point: &str) -> bool {
+            let kill = {
+                let mut at = self.kill_at.lock().unwrap();
+                let kill = *at == Some(point);
+                if kill {
+                    *at = None;
+                }
+                kill
+            };
+            if kill {
+                eprintln!("nodus: kill -9 в точке «{point}»");
+                std::process::abort();
+            }
             let fire = {
                 let mut at = self.crash_at.lock().unwrap();
                 let fire = *at == Some(point);
