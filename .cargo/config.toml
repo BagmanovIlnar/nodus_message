@@ -1,0 +1,4 @@
+
+# libopus в audiopus_sys 0.2 объявлен под cmake < 3.5; cmake 4 отказывается без этой подсказки.
+[env]
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"

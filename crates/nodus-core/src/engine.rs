@@ -264,6 +264,11 @@ pub enum Command {
         call: i64,
         data: Vec<u8>,
     },
+    /// Кадр аудио Opus (20 мс моно 16 кГц) — как аудио: UDP и канал чата.
+    CallOpus {
+        call: i64,
+        data: Vec<u8>,
+    },
     /// Резервная копия профиля (M9) в `path` под `passphrase`.
     ExportBackup {
         path: PathBuf,
@@ -1097,11 +1102,15 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
             Reply::Ok
         }
         Command::CallMedia { call, data } => {
-            c.call_media(call, data, false);
+            c.call_media(call, data, MEDIA_AUDIO);
             Reply::Ok
         }
         Command::CallVideo { call, data } => {
-            c.call_media(call, data, true);
+            c.call_media(call, data, MEDIA_VIDEO);
+            Reply::Ok
+        }
+        Command::CallOpus { call, data } => {
+            c.call_media(call, data, MEDIA_OPUS);
             Reply::Ok
         }
         Command::ExportBackup { path, passphrase } => {
@@ -1338,6 +1347,7 @@ struct Call {
 /// Вид медиа: первый байт кадра.
 const MEDIA_AUDIO: u8 = 0;
 const MEDIA_VIDEO: u8 = 1;
+const MEDIA_OPUS: u8 = 2;
 
 /// UDP‑сокет звонка: кандидаты «ip:порт» с точки зрения `targets` (для
 /// localhost — 127.0.0.1), поток чтения медиа; `stun` — адрес релея: поток сам
@@ -1742,7 +1752,7 @@ impl Core {
     /// Кадр медиа собеседнику: первый байт — вид, дальше шифр ключом звонка,
     /// nonce = номер ‖ seq. Аудио дублируется по UDP (кандидаты собеседника),
     /// пока не подтверждён адрес; видео — только по каналу чата.
-    fn call_media(&mut self, call: i64, data: Vec<u8>, video: bool) {
+    fn call_media(&mut self, call: i64, data: Vec<u8>, kind: u8) {
         let Some(c) = self
             .calls
             .get_mut(&call)
@@ -1754,7 +1764,7 @@ impl Core {
         c.seq = c.seq.wrapping_add(1);
         // UDP подтверждён свежим кадром оттуда — аудио идёт только по UDP;
         // иначе — по обоим путям сразу (дырокол и страховка).
-        let udp_live = !video
+        let udp_live = kind != MEDIA_VIDEO
             && c.remote.is_some()
             && c.last_udp_at
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
@@ -1770,7 +1780,7 @@ impl Core {
         let mut nonce = [0u8; 12];
         nonce[..8].copy_from_slice(&call.to_be_bytes());
         nonce[8..].copy_from_slice(&seq.to_be_bytes());
-        let mut body = vec![if video { MEDIA_VIDEO } else { MEDIA_AUDIO }];
+        let mut body = vec![kind];
         body.extend_from_slice(&data);
         let tag = match ChaCha20Poly1305::new(Key::from_slice(&key)).encrypt_in_place_detached(
             Nonce::from_slice(&nonce),
@@ -1782,7 +1792,7 @@ impl Core {
         };
         body.extend_from_slice(&tag);
         let mut packet = Vec::with_capacity(12 + body.len());
-        if !video
+        if kind != MEDIA_VIDEO
             && !targets.is_empty()
             && let Some(sock) = &udp
         {

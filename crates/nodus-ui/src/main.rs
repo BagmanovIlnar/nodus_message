@@ -1860,10 +1860,15 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                                 ));
                             }
                         }
-                        // Аудио: µ-law 16 кГц — в плеер.
-                        _ => {
+                        // Аудио: Opus (2) или µ-law (0) — в плеер.
+                        Some(2) => {
                             if let Some(player) = &c.player {
                                 player.push(&data[1..]);
+                            }
+                        }
+                        _ => {
+                            if let Some(player) = &c.player {
+                                player.push_ulaw(&data[1..]);
                             }
                         }
                     }
@@ -2375,7 +2380,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 let call_id = c.call;
                 return call(
                     &app.engine,
-                    Command::CallMedia {
+                    Command::CallOpus {
                         call: call_id,
                         data: chunk,
                     },

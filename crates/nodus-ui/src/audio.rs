@@ -1,7 +1,9 @@
 //! Запись и воспроизведение голосовых сообщений (M7) через rodio/cpal.
 //! Кодек и контейнер — [`nodus_core::voice`]: записываем моно 16 кГц, играем
-//! как есть (rodio сам подгоняет под устройство).
-//! ponytail: без уровня громкости и волны — индикатор записи только таймер.
+//! как есть (rodio сам подгоняет под устройство). Звонки (M8) — Opus: 20 мс
+//! моно 16 кГц, 24 кбит/с (≈60 байт на кадр вместо 320 у µ-law).
+//! ponytail: без эхоподавления — macOS даёт его системным voice‑processing, но
+//! cpal не умеет VPIO; пока — наушники.
 
 use nodus_core::voice;
 use rodio::buffer::SamplesBuffer;
@@ -117,7 +119,19 @@ impl Playing {
     }
 }
 
-/// Поток с микрофона для звонка: µ-law 16 кГц кусками по 20 мс; заканчивается,
+/// Опытное значение: 20 мс моно 16 кГц = 320 отсчётов.
+pub const OPUS_FRAME: usize = voice::RATE as usize / 50;
+
+fn opus_encoder() -> Result<opus::Encoder, String> {
+    let mut enc = opus::Encoder::new(voice::RATE, opus::Channels::Mono, opus::Application::Voip)
+        .map_err(|e| e.to_string())?;
+    enc.set_bitrate(opus::Bitrate::Bits(24_000))
+        .map_err(|e| e.to_string())?;
+    enc.set_complexity(5).map_err(|e| e.to_string())?;
+    Ok(enc)
+}
+
+/// Поток с микрофона для звонка: Opus 16 кГц моно, кадры по 20 мс; заканчивается,
 /// когда получатель (подписка) исчезает.
 pub fn mic_chunks() -> iced::futures::channel::mpsc::UnboundedReceiver<Vec<u8>> {
     let (tx, rx) = iced::futures::channel::mpsc::unbounded();
@@ -133,6 +147,9 @@ pub fn mic_chunks() -> iced::futures::channel::mpsc::UnboundedReceiver<Vec<u8>> 
                 Ok(mic) => mic,
                 Err(_) => return,
             };
+            let Ok(mut enc) = opus_encoder() else {
+                return;
+            };
             let cfg = mic.config();
             let (rate, channels) = (cfg.sample_rate.get(), cfg.channel_count.get());
             let chunk = (rate as usize * channels as usize / 50).max(1);
@@ -141,10 +158,13 @@ pub fn mic_chunks() -> iced::futures::channel::mpsc::UnboundedReceiver<Vec<u8>> 
                 raw.push(s);
                 if raw.len() >= chunk {
                     let pcm = voice::to_mono(&raw, channels);
-                    let pcm = voice::resample(&pcm, rate, voice::RATE);
-                    let ulaw: Vec<u8> = pcm.iter().map(|&x| voice::linear_to_ulaw(x)).collect();
+                    let mut pcm = voice::resample(&pcm, rate, voice::RATE);
                     raw.clear();
-                    if tx.unbounded_send(ulaw).is_err() {
+                    // Ровно 20 мс (устройство может дать 44,1 кГц → 319/321).
+                    pcm.resize(OPUS_FRAME, 0);
+                    if let Ok(frame) = enc.encode_vec(&pcm, 400)
+                        && tx.unbounded_send(frame).is_err()
+                    {
                         return;
                     }
                 }
@@ -158,28 +178,72 @@ pub fn mic_chunks() -> iced::futures::channel::mpsc::UnboundedReceiver<Vec<u8>> 
 pub struct StreamPlayer {
     _sink: rodio::MixerDeviceSink,
     player: Player,
+    /// Opus‑декодер.
+    opus: std::sync::Mutex<opus::Decoder>,
 }
 
 impl StreamPlayer {
     pub fn new() -> Result<Self, String> {
         let sink = DeviceSinkBuilder::open_default_sink().map_err(|e| format!("Динамик: {e}"))?;
         let player = Player::connect_new(sink.mixer());
+        let opus = opus::Decoder::new(voice::RATE, opus::Channels::Mono)
+            .map_err(|e| format!("Opus: {e}"))?;
         Ok(Self {
             _sink: sink,
             player,
+            opus: std::sync::Mutex::new(opus),
         })
     }
 
-    pub fn push(&self, ulaw: &[u8]) {
-        let pcm: Vec<f32> = ulaw
-            .iter()
-            .map(|&u| voice::ulaw_to_linear(u) as f32 / 32768.0)
-            .collect();
+    fn play(&self, pcm: Vec<i16>) {
+        let pcm: Vec<f32> = pcm.iter().map(|&s| s as f32 / 32768.0).collect();
         let buffer = SamplesBuffer::new(
             NonZeroU16::new(1).expect("1 ≠ 0"),
             NonZeroU32::new(voice::RATE).expect("RATE ≠ 0"),
             pcm,
         );
         self.player.append(buffer);
+    }
+
+    /// Кадр Opus от собеседника.
+    pub fn push(&self, frame: &[u8]) {
+        let Ok(mut dec) = self.opus.lock() else {
+            return;
+        };
+        let mut out = vec![0i16; OPUS_FRAME * 2];
+        if dec.decode(frame, &mut out, false).is_ok() {
+            self.play(out);
+        }
+    }
+
+    /// µ-law 16 кГц — старый формат (до Opus).
+    pub fn push_ulaw(&self, ulaw: &[u8]) {
+        let pcm: Vec<i16> = ulaw.iter().map(|&u| voice::ulaw_to_linear(u)).collect();
+        self.play(pcm);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Opus: кадр 20 мс кодируется в десятки байт и декодируется в те же 320 отсчётов.
+    #[test]
+    fn opus_frame_roundtrip() {
+        let mut enc = opus_encoder().unwrap();
+        let pcm: Vec<i16> = (0..OPUS_FRAME)
+            .map(|i| ((i as f32 * 0.1).sin() * 8000.0) as i16)
+            .collect();
+        let frame = enc.encode_vec(&pcm, 400).unwrap();
+        assert!(
+            frame.len() < 120 && !frame.is_empty(),
+            "{} байт",
+            frame.len()
+        );
+        let mut dec = opus::Decoder::new(voice::RATE, opus::Channels::Mono).unwrap();
+        let mut out = vec![0i16; OPUS_FRAME * 2];
+        let n = dec.decode(&frame, &mut out, false).unwrap();
+        assert_eq!(n, OPUS_FRAME);
+        assert!(out[..n].iter().any(|&s| s.abs() > 100), "не тишина");
     }
 }
