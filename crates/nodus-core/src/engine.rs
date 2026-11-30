@@ -1273,16 +1273,16 @@ impl Core {
         // после рукопожатия (`call_dialing`). Как в TD: трубка сама соединяет.
         let online = self.conn_for(&peer).is_some();
         if !online {
-            let address = conv
-                .address
-                .as_deref()
-                .filter(|a| !a.is_empty())
-                .ok_or_else(|| {
-                    Error::Invalid(
-                        "Адрес собеседника неизвестен — попросите новое приглашение".into(),
-                    )
-                })?;
-            self.reach(&peer, Some(address), emit);
+            let address = conv.address.as_deref().filter(|a| !a.is_empty());
+            // Без адреса (у собеседника нет своего слушателя) — только через релей.
+            let at_relay = self
+                .relay
+                .as_ref()
+                .is_some_and(|r| r.ready && r.online.contains(&peer));
+            if address.is_none() && !at_relay {
+                return Err(Error::Invalid("Собеседник не в сети".into()));
+            }
+            self.reach(&peer, address, emit);
         }
         let id = self.now();
         let mut key = [0u8; 32];
@@ -3082,10 +3082,11 @@ impl Core {
                 self.online(&conv, false, emit);
                 // Звонок по этому соединению — тоже конец (M8): медиа идти некуда.
                 let peer = conn.peer.clone().unwrap_or_default();
+                // Ждущий дозвона (`Dialing`) к соединению не привязан — не трогаем.
                 let lost: Vec<i64> = self
                     .calls
                     .iter()
-                    .filter(|(_, c)| c.peer == peer)
+                    .filter(|(_, c)| c.peer == peer && c.state != CallState::Dialing)
                     .map(|(id, _)| *id)
                     .collect();
                 for id in lost {

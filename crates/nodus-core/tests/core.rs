@@ -3257,3 +3257,107 @@ fn call_dials_the_peer_before_ringing() {
     };
     assert_eq!(sa, CallState::Outgoing, "у Алисы — «Звонок…» после дозвона");
 }
+
+/// Звонок без адреса собеседника (Алиса без своего слушателя позвонила Бобу
+/// сама): Боб после перезапуска дозванивается через релей — «Соединение…» →
+/// у Алисы «звонит».
+#[test]
+fn call_without_address_goes_through_relay() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = nodus_relay::serve(listener).unwrap();
+    let relay_addr = relay.local_addr().unwrap().to_string();
+    let dir = fresh_dir("call-relay");
+    let (a, b) = (open_in(&dir, "a.db", 1), open_in(&dir, "b.db", 2));
+    let (mut ea, mut eb) = (a.subscribe(), b.subscribe());
+    for (e, name) in [(&a, "Алиса"), (&b, "Боб")] {
+        e.call_blocking(Command::SetSetting {
+            key: "profile.name".into(),
+            value: name.into(),
+        })
+        .unwrap();
+    }
+    let (url, _) = invite(&b);
+    a.call_blocking(Command::Connect { target: url }).unwrap();
+    let (_ca, cb) = (secured(&mut ea), secured(&mut eb));
+    assert!(cb.address.is_none(), "у Боба нет адреса Алисы");
+    for e in [&a, &b] {
+        e.call_blocking(Command::SetSetting {
+            key: "relay.address".into(),
+            value: relay_addr.clone(),
+        })
+        .unwrap();
+    }
+    for rx in [&mut ea, &mut eb] {
+        assert!(matches!(
+            wait_until(rx, |d| matches!(
+                d,
+                EventData::Relay {
+                    connected: true,
+                    ..
+                }
+            )),
+            EventData::Relay {
+                connected: true,
+                ..
+            }
+        ));
+    }
+    // Без релея и без адреса — честное «не в сети», а не «попросите приглашение».
+    drop(b);
+    drop(eb);
+    let b = open_in(&dir, "b.db", 2);
+    let mut eb = b.subscribe();
+    assert_eq!(
+        b.call_blocking(Command::Call {
+            conversation_id: cb.id
+        })
+        .unwrap_err()
+        .to_string(),
+        "некорректный ввод: Собеседник не в сети"
+    );
+    b.call_blocking(Command::SetSetting {
+        key: "relay.address".into(),
+        value: relay_addr.clone(),
+    })
+    .unwrap();
+    assert!(matches!(
+        wait_until(&mut eb, |d| matches!(
+            d,
+            EventData::Relay {
+                connected: true,
+                ..
+            }
+        )),
+        EventData::Relay {
+            connected: true,
+            ..
+        }
+    ));
+    b.call_blocking(Command::Call {
+        conversation_id: cb.id,
+    })
+    .unwrap();
+    let EventData::Call {
+        call: call_b,
+        state: sb,
+        ..
+    } = wait_until(&mut eb, |d| matches!(d, EventData::Call { .. }))
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        sb,
+        CallState::Dialing,
+        "соединения нет — дозвон через релей"
+    );
+    let EventData::Call {
+        call: call_a,
+        state: sa,
+        ..
+    } = wait_until(&mut ea, |d| matches!(d, EventData::Call { .. }))
+    else {
+        unreachable!()
+    };
+    assert_eq!((call_a, sa), (call_b, CallState::Ringing), "у Алисы звонит");
+    relay.stop();
+}
