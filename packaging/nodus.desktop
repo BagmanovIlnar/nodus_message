@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Nodus
+GenericName=Messenger
+Comment=Децентрализованный мессенджер со сквозным шифрованием
+Exec=nodus
+Icon=nodus
+Terminal=false
+Categories=Network;InstantMessaging;
+StartupWMClass=nodus
