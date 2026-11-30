@@ -1089,6 +1089,31 @@ pub(crate) fn my_reaction(conn: &Connection, message_id: i64) -> Result<Option<S
         .optional()?)
 }
 
+/// Кто сколько занимает: сообщения и вложения по чатам, по убыванию веса.
+pub fn usage(conn: &Connection) -> Result<Vec<ChatUsage>, Error> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT c.id, c.title, COUNT(DISTINCT m.id), COALESCE(SUM(f.len), 0)
+         FROM conversations c
+         LEFT JOIN messages m ON m.conversation_id = c.id
+         LEFT JOIN files f ON f.message_id = m.id AND f.got >= 0
+         GROUP BY c.id ORDER BY 4 DESC, 3 DESC LIMIT 12",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(ChatUsage {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            messages: r.get(2)?,
+            bytes: r.get(3)?,
+        })
+    })?;
+    rows.map(|r| r.map_err(Error::from)).collect()
+}
+
+/// Вложения очищены с диска: скачанное — снова «не скачано» (перекачает по просьбе).
+pub fn reset_files(conn: &Connection) -> Result<usize, Error> {
+    Ok(conn.execute("UPDATE files SET got = 0 WHERE got > 0", [])?)
+}
+
 /// Поставить/заменить (`Some`) или снять (`None`) реакцию `aid`; ответ — сообщение.
 pub(crate) fn set_reaction(
     conn: &Connection,

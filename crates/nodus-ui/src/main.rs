@@ -100,6 +100,10 @@ pub enum Message {
     BackupPassphrase(String),
     BackupSave,
     BackupDone(Result<PathBuf, String>),
+    /// Вложения очищены — пересчитать хранилище и перечитать чат `id`.
+    StorageCleared(i64),
+    /// Экран «Хранилище»: удалить скачанные вложения.
+    StorageClear,
     /// Микрофон: начать запись; повторное нажатие — остановить и отправить.
     VoiceRecord,
     VoiceCancel,
@@ -269,6 +273,8 @@ pub struct Settings {
     pub port: String,
     /// Приходит из ядра ответом на `GetIdentity`.
     pub identity: Option<nodus_core::IdentityInfo>,
+    /// Приходит из ядра ответом на `StorageStats`.
+    pub storage: Option<nodus_core::StorageStats>,
 }
 
 /// Открытое меню сообщения или чата (для чата `id` — номер чата).
@@ -690,6 +696,7 @@ impl App {
                 relay: String::new(),
                 port: String::new(),
                 identity: None,
+                storage: None,
             }),
             chat_menu: None,
             my_address: String::new(),
@@ -1605,6 +1612,11 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                     s.identity = Some(info);
                 }
             }
+            Reply::StorageStats(stats) => {
+                if let Some(s) = app.settings.as_mut() {
+                    s.storage = Some(stats);
+                }
+            }
             // Состояние приносят события; поиск приходит как `SearchDone`.
             Reply::Sent(_)
             | Reply::Message(_)
@@ -1903,8 +1915,12 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                             .to_owned()
                     },
                     identity: None,
+                    storage: None,
                 });
-                return call(&app.engine, Command::GetIdentity);
+                return Task::batch([
+                    call(&app.engine, Command::GetIdentity),
+                    call(&app.engine, Command::StorageStats),
+                ]);
             }
         }
         Message::SettingsClose => {
@@ -2259,6 +2275,21 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                     .map_err(|e| e.to_string());
                 Message::BackupDone(done)
             });
+        }
+        Message::StorageClear => {
+            // Удалить, пересчитать и перечитать открытый чат (состояния файлов).
+            let engine = app.engine.clone();
+            let conv = app.chats[app.selected].id;
+            return Task::future(async move {
+                let _ = engine.call(Command::ClearAttachments).await;
+                Message::StorageCleared(conv)
+            });
+        }
+        Message::StorageCleared(conv) => {
+            return Task::batch([
+                call(&app.engine, Command::StorageStats),
+                load(&app.engine, conv),
+            ]);
         }
         Message::BackupDone(result) => {
             app.banner = Some(match result {
@@ -2847,7 +2878,10 @@ fn main() -> iced::Result {
                     ),
                     call(engine, Command::GetSettings),
                     if args.settings {
-                        call(engine, Command::GetIdentity)
+                        Task::batch([
+                            call(engine, Command::GetIdentity),
+                            call(engine, Command::StorageStats),
+                        ])
                     } else {
                         Task::none()
                     },

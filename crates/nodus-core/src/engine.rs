@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use crate::mls::{App, Mls};
 use crate::model::{
     Attachment, CallState, ContactInfo, Conversation, FileKind, FileState, Member, Message,
-    OutboxState, Trust,
+    OutboxState, StorageStats, Trust,
 };
 use crate::net::Stream;
 use crate::net::{self, Frame};
@@ -167,6 +167,10 @@ pub enum Command {
     },
     /// Имя, короткий ID, отпечаток и устройство — для окна настроек.
     GetIdentity,
+    /// Сколько занято (база, вложения, по чатам) — экран «Хранилище».
+    StorageStats,
+    /// Удалить скачанные вложения с диска (сообщения остаются).
+    ClearAttachments,
     /// Ссылка приглашения `nodus://invite#…` от нашего имени.
     GetInvite,
     /// «Информация о контакте»: ID, код безопасности, доверие.
@@ -276,6 +280,7 @@ pub enum Reply {
     Conversation(Conversation),
     Listening(String),
     Identity(crate::identity::IdentityInfo),
+    StorageStats(StorageStats),
     Invite(String),
     Contact(ContactInfo),
     Members(Vec<Member>),
@@ -864,6 +869,25 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
             Reply::Ok
         }
         Command::GetIdentity => Reply::Identity(crate::identity::info(&conn)?),
+        Command::StorageStats => {
+            let files = crate::backup::read_files(&c.files);
+            Reply::StorageStats(StorageStats {
+                db_bytes: conn
+                    .path()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .map_or(0, |m| m.len()),
+                files_bytes: files.iter().map(|(_, b)| b.len() as u64).sum(),
+                files: files.len(),
+                chats: storage::usage(&conn)?,
+            })
+        }
+        Command::ClearAttachments => {
+            let n = c.clear_attachments()?;
+            emit(EventData::Notice(format!(
+                "Вложения удалены ({n}); сообщения и миниатюры на месте — по клику скачаются снова"
+            )));
+            Reply::Ok
+        }
         Command::GetInvite => {
             if c.port == 0 {
                 return Err(Error::Invalid(
@@ -1064,8 +1088,9 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
             let key = c
                 .db_key
                 .ok_or_else(|| Error::Invalid("ключ базы неизвестен".into()))?;
-            let bytes =
-                crate::backup::export(&key, &db_bytes, &passphrase).map_err(Error::Invalid)?;
+            let files = crate::backup::read_files(&c.files);
+            let bytes = crate::backup::export(&key, &db_bytes, &files, &passphrase)
+                .map_err(Error::Invalid)?;
             std::fs::write(&path, bytes).map_err(|e| Error::Invalid(e.to_string()))?;
             Reply::Ok
         }
@@ -1338,6 +1363,23 @@ impl Core {
             state,
         });
         Ok(())
+    }
+
+    /// Удалить файлы вложений из папки профиля; записи `files` — снова «не скачано».
+    fn clear_attachments(&mut self) -> Result<usize> {
+        let mut n = 0;
+        let Ok(entries) = std::fs::read_dir(&self.files) else {
+            return Ok(0);
+        };
+        for e in entries.flatten() {
+            if e.path().extension().is_some_and(|x| x == "bin")
+                && std::fs::remove_file(e.path()).is_ok()
+            {
+                n += 1;
+            }
+        }
+        storage::reset_files(&self.conn)?;
+        Ok(n)
     }
 
     /// Закреп в группе едет остальным внутри MLS: `(автор, номер)` или откреп.

@@ -138,6 +138,24 @@ pub struct Message {
     pub state: Option<OutboxState>,
 }
 
+/// Экран «Хранилище» (M9): сколько занято и где.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorageStats {
+    pub db_bytes: u64,
+    pub files_bytes: u64,
+    pub files: usize,
+    /// Чаты по убыванию веса вложений (верхние).
+    pub chats: Vec<ChatUsage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatUsage {
+    pub id: i64,
+    pub title: String,
+    pub messages: i64,
+    pub bytes: u64,
+}
+
 /// Одна реакция на сообщение: эмодзи, сколько поставили, поставили ли мы.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Reaction {

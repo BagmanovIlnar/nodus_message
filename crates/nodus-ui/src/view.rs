@@ -515,7 +515,8 @@ fn settings_overlay<'a>(app: &'a App) -> El<'a> {
             p.window_fg
         }
     };
-    let card = container(
+    // Окно выше экрана не растёт: лист прокручивается.
+    let card = container(scrollable(
         column![
             text("Настройки")
                 .font(theme::SEMIBOLD)
@@ -582,7 +583,7 @@ fn settings_overlay<'a>(app: &'a App) -> El<'a> {
             invite_row(app, p),
             space::vertical().height(12.0),
             sheet_label(
-                "Резервная копия — база и ключ под паролем (для другой машины)",
+                "Резервная копия — база, ключ и вложения под паролем (для другой машины)",
                 p
             ),
             match &app.backup {
@@ -604,11 +605,40 @@ fn settings_overlay<'a>(app: &'a App) -> El<'a> {
                 .into(),
             },
             space::vertical().height(12.0),
+            sheet_label(
+                "Устройства: это устройство — одно на профиль. Второе — та же копия профиля на другой машине (nodus --restore=<копия> --passphrase=<пароль>). Отдельные устройства с общим аккаунтом — после v1.",
+                p,
+            ),
+            space::vertical().height(6.0),
+            sheet_label("Хранилище — база, вложения и кто их сколько занимает", p),
+            match &s.storage {
+                None => text("…").size(13.0).color(p.window_sub_fg),
+                Some(st) => text(format!(
+                    "База {} · вложения {} ({} файлов){}",
+                    nodus_core::human_len(st.db_bytes),
+                    nodus_core::human_len(st.files_bytes),
+                    st.files,
+                    st.chats
+                        .iter()
+                        .filter(|c| c.bytes > 0)
+                        .take(5)
+                        .map(|c| format!("\n{} · {}", c.title, nodus_core::human_len(c.bytes)))
+                        .collect::<String>()
+                ))
+                .size(13.0)
+                .color(p.window_fg),
+            },
+            match s.storage.as_ref().filter(|st| st.files > 0) {
+                Some(_) => sheet_button("Очистить вложения", p, Message::StorageClear),
+                None => space::Space::new().height(0.0).into(),
+            },
+            space::vertical().height(12.0),
             sheet_button("Закрыть", p, Message::SettingsClose),
         ]
         .width(440.0)
         .spacing(6.0),
-    )
+    ))
+    .max_height((app.height - 24.0).max(240.0))
     .padding(16.0)
     .style(move |_| theme::surface(p.window_bg, 8.0));
     let card: El<'a> = container(card)
@@ -669,7 +699,7 @@ fn dialog_overlay<'a>(app: &'a App) -> El<'a> {
                     invite_row(app, p),
                     space::vertical().height(12.0),
                     sheet_label(
-                        "Резервная копия — база и ключ под паролем (для другой машины)",
+                        "Резервная копия — база, ключ и вложения под паролем (для другой машины)",
                         p
                     ),
                     match &app.backup {

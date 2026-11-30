@@ -3148,13 +3148,19 @@ fn call_goes_through_mls_signalling_and_encrypted_media() {
     );
 }
 
-/// Резервная копия (M9): база с сообщениями уезжает в файл под паролем; тот же
-/// файл с тем же паролем открывается как база (ключ восстановлен), с другим
-/// паролем — нет.
+/// Резервная копия (M9): база с сообщениями и папка вложений уезжают в файл под
+/// паролем; тот же файл с тем же паролем открывается как база (ключ
+/// восстановлен), с другим паролем — нет.
 #[test]
 fn backup_export_and_restore_keep_history() {
     let dir = fresh_dir("backup");
-    let e = open_in(&dir, "a.db", 1);
+    let files = dir.join("files");
+    std::fs::create_dir_all(&files).unwrap();
+    std::fs::write(files.join("aa01.bin"), [1u8; 700]).unwrap();
+    let e = Engine::start_with_dir(
+        Storage::open_with_key(dir.join("a.db").to_str().unwrap(), &[1; 32]).unwrap(),
+        files,
+    );
     send(&e, SAVED_ID, "заметка для копии");
     let path = dir.join("nodus.backup");
     e.call_blocking(Command::ExportBackup {
@@ -3171,8 +3177,13 @@ fn backup_export_and_restore_keep_history() {
         "короткий пароль не берём"
     );
     let bytes = std::fs::read(&path).unwrap();
-    assert_eq!(&bytes[..13], b"NODUS-BACKUP1");
-    let (key, db) = nodus_core::backup::restore(&bytes, "пароль-123").unwrap();
+    assert_eq!(&bytes[..13], b"NODUS-BACKUP2");
+    let (key, db, files) = nodus_core::backup::restore(&bytes, "пароль-123").unwrap();
+    assert_eq!(
+        files,
+        vec![("aa01.bin".to_owned(), vec![1u8; 700])],
+        "папка вложений — в копии"
+    );
     assert!(nodus_core::backup::restore(&bytes, "не тот").is_err());
     let restored = dir.join("restored.db");
     std::fs::write(&restored, db).unwrap();
@@ -3593,4 +3604,45 @@ fn group_pin_is_shared_inside_mls() {
         ),
         EventData::ConversationUpdated(_)
     ));
+}
+
+/// Экран «Хранилище» (M9): база и папка вложений на виду; «Очистить вложения»
+/// убирает файлы с диска, база и сообщения остаются.
+#[test]
+fn storage_stats_and_clear_attachments() {
+    let dir = fresh_dir("storage");
+    let files = dir.join("files");
+    std::fs::create_dir_all(&files).unwrap();
+    let a = open_files(&dir, "a.db", 1, &files);
+    std::fs::write(files.join("ff00.bin"), [3u8; 1000]).unwrap();
+    std::fs::write(files.join("notes.txt"), "не вложение").unwrap();
+    send(&a, SAVED_ID, "заметка");
+    let Reply::StorageStats(st) = a.call_blocking(Command::StorageStats).unwrap() else {
+        unreachable!()
+    };
+    assert!(st.db_bytes > 0, "база на месте");
+    assert_eq!(
+        (st.files, st.files_bytes),
+        (1, 1000),
+        "только .bin — вложение"
+    );
+    assert!(st.chats.iter().any(|c| c.id == SAVED_ID && c.messages == 1));
+    a.call_blocking(Command::ClearAttachments).unwrap();
+    assert!(!files.join("ff00.bin").exists());
+    assert!(files.join("notes.txt").exists(), "чужие файлы не трогаем");
+    let Reply::StorageStats(st) = a.call_blocking(Command::StorageStats).unwrap() else {
+        unreachable!()
+    };
+    assert_eq!((st.files, st.files_bytes), (0, 0));
+    let Reply::Messages(ms) = a
+        .call_blocking(Command::LoadMessages {
+            conversation_id: SAVED_ID,
+            before: None,
+            limit: 10,
+        })
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(ms.len(), 1, "сообщения остались");
 }
