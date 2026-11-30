@@ -14,6 +14,14 @@ sha2 = "0.10"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
+# TLS к релею (ADR‑031): rustls на ring (aws-lc требует cmake), сертификат — rcgen.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring"] }
+time = "0.3"
+
+# poll(2) для будильника читателя (unix); Windows ждёт по таймауту.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [build-dependencies]
 prost-build = "0.14.6"

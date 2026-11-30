@@ -2030,7 +2030,12 @@ impl Core {
         self.relay_gen += 1;
         self.relay_dialing = true;
         self.relay_retry = None;
-        crate::relay::connect(addr, self.relay_gen, self.tx.clone());
+        // Закреплённый отпечаток сертификата TLS‑релея (TOFU при первом подключении).
+        let pin = storage::read_settings(&self.conn)
+            .ok()
+            .and_then(|s| s.get("relay.fp").cloned())
+            .and_then(|hex| nodus_protocol::tls::parse_fp(&hex));
+        crate::relay::connect(addr, self.relay_gen, pin, self.tx.clone());
     }
 
     /// Событие относится к текущему подключению.
@@ -2049,6 +2054,14 @@ impl Core {
             let _ = link.control.shutdown(std::net::Shutdown::Both);
             return;
         }
+        // Отпечаток сертификата TLS‑релея: при первом подключении закрепили —
+        // показываем в настройках; другой отпечаток сюда бы не дошёл.
+        if let Some(fp) = link.fingerprint {
+            let hex = nodus_protocol::tls::hex_fp(&fp);
+            if storage::set_setting(&self.conn, "relay.fp", &hex).is_ok() {
+                emit(EventData::SettingsChanged("relay.fp".into(), hex));
+            }
+        }
         let (frame, hello) = match self.hello_frame(false) {
             Ok(x) => x,
             Err(e) => {
@@ -2060,14 +2073,10 @@ impl Core {
             unreachable!("hello_frame возвращает Hello");
         };
         let root = self.mls.root().to_vec();
-        if link
-            .out
-            .send(RelayFrame::Hello {
-                signed: signed.clone(),
-                root,
-            })
-            .is_err()
-        {
+        if !link.out.send(&RelayFrame::Hello {
+            signed: signed.clone(),
+            root,
+        }) {
             return;
         }
         self.relay_since = Some(Instant::now());
@@ -2095,8 +2104,9 @@ impl Core {
             .sign_device(&nodus_protocol::relay_proof(&r.hello, &nonce).map_err(preimage_err)?)?;
         r.link
             .out
-            .send(RelayFrame::Proof { signature: sig })
-            .map_err(|_| Error::Net("релей недоступен".into()))
+            .send(&RelayFrame::Proof { signature: sig })
+            .then_some(())
+            .ok_or_else(|| Error::Net("релей недоступен".into()))
     }
 
     fn relay_ready(
@@ -2174,11 +2184,12 @@ impl Core {
         r.link.pending.lock().unwrap().insert(tag, tx);
         r.link
             .out
-            .send(RelayFrame::Open {
+            .send(&RelayFrame::Open {
                 tag,
                 to: aid.to_vec(),
             })
-            .map_err(|_| Error::Net("релей недоступен".into()))?;
+            .then_some(())
+            .ok_or_else(|| Error::Net("релей недоступен".into()))?;
         r.pending.insert(tag, (aid.to_vec(), rx));
         Ok(())
     }
@@ -2265,6 +2276,12 @@ impl Core {
         }
         if let Some(r) = &reason {
             trace(format!("релей: {r}"));
+            if r.contains("отпечаток") {
+                // Подменённый релей: переподключения бессмысленны — говорим прямо.
+                emit(EventData::Notice(format!(
+                    "Релей не подключён: {r}. Если релей точно ваш — сохраните адрес в настройках заново"
+                )));
+            }
         }
         self.drop_relay();
         self.relay_since = None;

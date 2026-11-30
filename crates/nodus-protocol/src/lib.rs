@@ -9,6 +9,7 @@ pub mod framing;
 pub mod invite;
 pub mod preimage;
 pub mod relay;
+pub mod tls;
 mod verify;
 
 pub use invite::{INVITE_PREFIX, InviteError, invite_url, parse_invite_url, verify_invite};
@@ -18,6 +19,7 @@ pub use preimage::{
     device_revocation, envelope, features, hello, relay_proof,
 };
 pub use relay::{RELAY_CHUNK, RelayFrame};
+pub use tls::BoxWire;
 pub use verify::{
     VerifyError, verify, verify_challenge, verify_credential, verify_envelope, verify_hello,
     verify_relay_hello, verify_relay_proof, verify_revocation,

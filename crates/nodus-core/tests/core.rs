@@ -2530,6 +2530,110 @@ fn relay_carries_chat_when_direct_address_is_dead() {
     relay.stop();
 }
 
+/// TLS к релею (ADR‑031): `tls://` — рукопожатие и чат как по обычному релею,
+/// отпечаток сертификата закрепляется в настройках; релей с другим сертификатом
+/// по тому же адресу — «отпечаток не совпадает», соединение не устанавливается.
+#[test]
+fn relay_tls_pins_certificate_fingerprint() {
+    use nodus_protocol::tls::Identity;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let id = Identity::generate().unwrap();
+    let relay = nodus_relay::serve_tls_with_spool(listener, None, &id).unwrap();
+    let port = relay.local_addr().unwrap().port();
+    let tls_addr = format!("tls://127.0.0.1:{port}");
+    let dir = fresh_dir("relay-tls");
+    let (a, b) = (open_in(&dir, "a.db", 1), open_in(&dir, "b.db", 2));
+    let (mut ea, mut eb) = (a.subscribe(), b.subscribe());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    for (e, name) in [(&a, "Алиса"), (&b, "Боб")] {
+        e.call_blocking(Command::SetSetting {
+            key: "profile.name".into(),
+            value: name.into(),
+        })
+        .unwrap();
+        e.call_blocking(Command::SetSetting {
+            key: "relay.address".into(),
+            value: tls_addr.clone(),
+        })
+        .unwrap();
+    }
+    let up = |rx: &mut Rx| {
+        matches!(
+            wait_until(rx, |d| matches!(d, EventData::Relay { connected: true, .. })),
+            EventData::Relay { address, .. } if address == tls_addr
+        )
+    };
+    assert!(up(&mut ea) && up(&mut eb), "оба зашли по TLS");
+    let Reply::Settings(s) = a.call_blocking(Command::GetSettings).unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(
+        s.get("relay.fp").map(String::as_str),
+        Some(nodus_protocol::tls::hex_fp(&id.fingerprint()).as_str()),
+        "отпечаток закреплён"
+    );
+    // Чат по TLS‑релею — как по обычному.
+    let (_, invite) = invite(&b);
+    let url = nodus_protocol::invite_url(&invite).unwrap();
+    a.call_blocking(Command::Connect { target: url }).unwrap();
+    let conv_a = secured(&mut ea);
+    let conv_b = secured(&mut eb);
+    let sent = send(&a, conv_a.id, "привет по TLS");
+    wait_until(
+        &mut ea,
+        |d| matches!(d, EventData::MessageUpdated(m) if m.id == sent.id && acked(m)),
+    );
+    assert!(contact(&a, conv_a.id).online);
+    assert!(contact(&b, conv_b.id).online);
+    drop(b);
+    drop(eb);
+    wait_until(&mut ea, |d| online(d, conv_a.id, false));
+    relay.stop();
+    drop(relay);
+    // Тот же порт, другой сертификат: переподключение не проходит, отпечаток не меняется.
+    let listener = loop {
+        match std::net::TcpListener::bind(("127.0.0.1", port)) {
+            Ok(l) => break l,
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50))
+            }
+            Err(e) => panic!("порт релея не освободился: {e}"),
+        }
+    };
+    let other = Identity::generate().unwrap();
+    let relay2 = nodus_relay::serve_tls_with_spool(listener, None, &other).unwrap();
+    let notice = wait_until(&mut ea, |d| matches!(d, EventData::Notice(_)));
+    assert!(
+        matches!(&notice, EventData::Notice(s) if s.contains("отпечаток")),
+        "{notice:?}"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while let Ok(ev) = ea.try_recv() {
+        assert!(
+            !matches!(
+                ev.data,
+                EventData::Relay {
+                    connected: true,
+                    ..
+                }
+            ),
+            "с чужим сертификатом не подключается: {:?}",
+            ev.data
+        );
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let Reply::Settings(s) = a.call_blocking(Command::GetSettings).unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(
+        s.get("relay.fp").map(String::as_str),
+        Some(nodus_protocol::tls::hex_fp(&id.fingerprint()).as_str()),
+        "отпечаток не подменён"
+    );
+    relay2.stop();
+}
+
 /// Офлайн‑доставка через спул релея (M4): Боб ушёл, адрес мёртв — сообщение
 /// сдаётся релею («передано»), Боб при регистрации забирает его без единого
 /// соединения с Алисой, квитанция летит тем же спулом — у Алисы «доставлено».
@@ -2583,7 +2687,13 @@ fn relay_spool_delivers_when_recipient_was_away() {
         &mut ea,
         |d| matches!(d, EventData::MessageUpdated(m) if m.id == sent.id && m.state == Some(OutboxState::StoredAtRelay)),
     );
-    assert_eq!(relay.stats().2, 1, "запись у релея");
+    // «Передано» у отправителя — оптимистично; сама запись появляется у релея
+    // через мгновение.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while relay.stats().2 == 0 {
+        assert!(std::time::Instant::now() < deadline, "запись у релея");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     // Боб вернулся: забрал из спула, ни одного соединения с Алисой.
     let b = open_in(&dir, "b.db", 2);
     let mut eb = b.subscribe();

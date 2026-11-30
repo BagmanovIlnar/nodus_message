@@ -5,20 +5,23 @@
 //! сколько и когда. Потоки std, как в ядре: по потоку на соединение. Спул (M4):
 //! `Store` держит записи для офлайн‑адресата до его регистрации, `SpoolAck`
 //! удаляет, отправителю (если в сети) — `Delivered`. Записи — шифротексты MLS,
-//! релею недоступные.
+//! релею недоступные. TLS (ADR‑031): с сертификатом релей принимает клиентов
+//! по `tls://` — клиент закрепляет отпечаток при первом подключении.
 //! ponytail: реестр и спул в памяти (перезапуск релея теряет накопленное;
 //! персистентность — когда появится второй релей), квоты фиксированные,
 //! широковещательные Joined/Left всем — при сотнях клиентов сделать подписки по
 //! контактам.
 
-use nodus_protocol::RelayFrame;
 use nodus_protocol::nodus::protocol::v1::Hello;
 use nodus_protocol::relay::SpoolItem;
+use nodus_protocol::tls::{self, BoxWire};
+use nodus_protocol::{RelayFrame, framing};
 use prost::Message;
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -38,7 +41,11 @@ const SPOOL_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
 const SPOOL_CHUNK: usize = 512 * 1024;
 
 struct Peer {
-    writer: Arc<Mutex<TcpStream>>,
+    /// Очередь кадров этому клиенту; пишет поток его же сессии (TLS так умеет),
+    /// `wake` будит его сразу.
+    out: Out,
+    /// Клон сокета — закрыть сессию снаружи.
+    control: TcpStream,
     /// Поколение подключения: старый поток не должен снести регистрацию нового.
     generation: u64,
     pipes: Vec<u64>,
@@ -214,7 +221,7 @@ impl Registry {
 fn push_spool(reg: &Mutex<Registry>, aid: &Aid) {
     let (writer, items) = {
         let mut r = reg.lock().unwrap();
-        let Some(writer) = r.peers.get(aid).map(|p| p.writer.clone()) else {
+        let Some(writer) = r.peers.get(aid).map(|p| p.out.clone()) else {
             return;
         };
         (writer, r.spool_items(aid))
@@ -250,45 +257,58 @@ impl Relay {
     /// Закрыть слушатель и всех клиентов.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
-        let peers: Vec<Arc<Mutex<TcpStream>>> = {
+        let peers: Vec<std::io::Result<TcpStream>> = {
             let r = self.reg.lock().unwrap();
-            r.peers.values().map(|p| p.writer.clone()).collect()
+            r.peers.values().map(|p| p.control.try_clone()).collect()
         };
-        for w in peers {
-            let _ = w.lock().unwrap().shutdown(std::net::Shutdown::Both);
+        for w in peers.into_iter().flatten() {
+            let _ = w.shutdown(std::net::Shutdown::Both);
         }
     }
 }
 
-fn send(writer: &Arc<Mutex<TcpStream>>, frame: &RelayFrame) -> bool {
-    let mut wire = Vec::new();
-    if nodus_protocol::relay::encode(frame, &mut wire).is_err() {
-        return false;
+/// Очередь кадров клиенту с будильником его потока.
+#[derive(Clone)]
+struct Out {
+    tx: Sender<RelayFrame>,
+    wake: tls::Wake,
+}
+
+impl Out {
+    /// Кадр в очередь; очередь мертва — клиент уже ушёл.
+    fn send(&self, frame: &RelayFrame) -> bool {
+        if self.tx.send(frame.clone()).is_err() {
+            return false;
+        }
+        self.wake.knock();
+        true
     }
-    let Ok(mut w) = writer.lock() else {
-        return false;
-    };
-    w.write_all(&wire).is_ok()
+}
+
+fn send(out: &Out, frame: &RelayFrame) -> bool {
+    out.send(frame)
+}
+
+/// Кадр из очереди в байты (ничего — `None`).
+fn next_wire(rx: &Receiver<RelayFrame>) -> Option<Vec<u8>> {
+    let frame = rx.try_recv().ok()?;
+    let mut wire = Vec::new();
+    nodus_protocol::relay::encode(&frame, &mut wire).ok()?;
+    Some(wire)
 }
 
 fn read(
-    stream: &mut TcpStream,
-    dec: &mut nodus_protocol::framing::Decoder,
+    stream: &mut dyn nodus_protocol::tls::Wire,
+    dec: &mut framing::Decoder,
+    wake: (&TcpStream, &tls::Wake),
 ) -> std::io::Result<RelayFrame> {
-    let mut buf = [0u8; 16 * 1024];
-    loop {
-        if let Some(body) = dec.pop() {
-            return postcard::from_bytes(&body).map_err(std::io::Error::other);
-        }
-        let n = stream.read(&mut buf)?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "соединение закрыто",
-            ));
-        }
-        dec.feed(&buf[..n]).map_err(std::io::Error::other)?;
-    }
+    tls::read_with(
+        stream,
+        dec,
+        |b| postcard::from_bytes(b).map_err(std::io::Error::other),
+        || None,
+        Some(wake),
+    )
 }
 
 /// Слушать входящие подключения (поток на каждого). Остановка — [`Relay::stop`].
@@ -300,6 +320,24 @@ pub fn serve(listener: TcpListener) -> std::io::Result<Relay> {
 pub fn serve_with_spool(
     listener: TcpListener,
     dir: Option<std::path::PathBuf>,
+) -> std::io::Result<Relay> {
+    serve_impl(listener, dir, None)
+}
+
+/// Как [`serve_with_spool`], но клиенты говорят TLS (сертификат `identity`).
+pub fn serve_tls_with_spool(
+    listener: TcpListener,
+    dir: Option<std::path::PathBuf>,
+    identity: &tls::Identity,
+) -> std::io::Result<Relay> {
+    let cfg = tls::server_config(identity).map_err(std::io::Error::other)?;
+    serve_impl(listener, dir, Some(cfg))
+}
+
+fn serve_impl(
+    listener: TcpListener,
+    dir: Option<std::path::PathBuf>,
+    tls: Option<tls::ServerTls>,
 ) -> std::io::Result<Relay> {
     let mut registry = Registry::default();
     if let Some(dir) = dir {
@@ -327,9 +365,23 @@ pub fn serve_with_spool(
                     Ok((stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let (reg, np, ng) = (reg.clone(), next_pipe.clone(), next_gen.clone());
+                        let tls = tls.clone();
                         let _ = std::thread::Builder::new()
                             .name("nodus-relay-session".into())
-                            .spawn(move || session(stream, reg, np, ng));
+                            .spawn(move || {
+                                let control = match stream.try_clone() {
+                                    Ok(c) => c,
+                                    Err(_) => return,
+                                };
+                                let stream: BoxWire = match &tls {
+                                    Some(cfg) => match tls::server(stream, cfg) {
+                                        Ok(s) => s,
+                                        Err(_) => return,
+                                    },
+                                    None => Box::new(stream),
+                                };
+                                session(stream, control, reg, np, ng)
+                            });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         if stop.load(Ordering::Relaxed) {
@@ -348,56 +400,71 @@ pub fn serve_with_spool(
     })
 }
 
-/// Одна сессия: регистрация, затем кадры до обрыва или простоя.
+/// Одна сессия: регистрация, затем кадры до обрыва или простоя. Поток сессии
+/// единственный владеет потоком: ждёт сокет и будильник (`Wake`) и пишет очередь
+/// (`Peer::out`) сразу, поэтому TLS работает без общих блокировок.
 fn session(
-    mut stream: TcpStream,
+    mut stream: BoxWire,
+    control: TcpStream,
     reg: Arc<Mutex<Registry>>,
     next_pipe: Arc<AtomicU64>,
     next_gen: Arc<AtomicU64>,
 ) {
-    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
-    let _ = stream.set_read_timeout(Some(REGISTER_TIMEOUT));
-    let mut dec = nodus_protocol::framing::Decoder::new();
-    let aid = match register(&mut stream, &mut dec) {
+    let _ = control.set_write_timeout(Some(WRITE_TIMEOUT));
+    let _ = control.set_read_timeout(Some(REGISTER_TIMEOUT));
+    let wake = tls::Wake::pair().expect("труба‑будильник релея");
+    let mut dec = framing::Decoder::new();
+    let aid = match register(&mut stream, &mut dec, (&control, &wake)) {
         Ok(aid) => aid,
         Err(e) => {
             eprintln!("nodus-relay: регистрация не принята: {e}");
             return;
         }
     };
-    let _ = stream.set_read_timeout(Some(IDLE));
-    let writer = match stream.try_clone() {
-        Ok(w) => Arc::new(Mutex::new(w)),
-        Err(_) => return,
-    };
+    let _ = control.set_read_timeout(Some(tls::POLL));
+    let (tx, queue) = std::sync::mpsc::channel::<RelayFrame>();
+    let out = Out { tx, wake };
     let generation = next_gen.fetch_add(1, Ordering::Relaxed);
     let online;
     {
         let mut r = reg.lock().unwrap();
         // Повторное подключение того же AID: старое заменяем, его каналы закрываем.
         if let Some(old) = r.peers.remove(&aid) {
-            let _ = old
-                .writer
-                .lock()
-                .unwrap()
-                .shutdown(std::net::Shutdown::Both);
+            let _ = old.control.shutdown(std::net::Shutdown::Both);
             close_pipes(&mut r, &aid, &old.pipes);
         }
         online = r.peers.keys().map(|a| a.to_vec()).collect();
         r.peers.insert(
             aid,
             Peer {
-                writer: writer.clone(),
+                out: out.clone(),
+                control: control.try_clone().expect("клон сокета сессии"),
                 generation,
                 pipes: Vec::new(),
             },
         );
     }
-    send(&writer, &RelayFrame::Welcome { online });
+    send(&out, &RelayFrame::Welcome { online });
     broadcast(&reg, &aid, &RelayFrame::Joined(aid.to_vec()));
     push_spool(&reg, &aid);
+    let mut last = std::time::Instant::now();
     loop {
-        let frame = match read(&mut stream, &mut dec) {
+        // Простой длиннее IDLE — закрыть свой сокет, чтение вернёт EOF.
+        if last.elapsed() > IDLE {
+            break;
+        }
+        let frame = match tls::read_with(
+            stream.as_mut(),
+            &mut dec,
+            |b| postcard::from_bytes(b).map_err(std::io::Error::other),
+            || {
+                if last.elapsed() > IDLE {
+                    let _ = control.shutdown(std::net::Shutdown::Both);
+                }
+                next_wire(&queue)
+            },
+            Some((&control, &out.wake)),
+        ) {
             Ok(f) => f,
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::UnexpectedEof {
@@ -406,10 +473,11 @@ fn session(
                 break;
             }
         };
+        last = std::time::Instant::now();
         let mut reply = Vec::new();
         match frame {
             RelayFrame::Ping => {
-                send(&writer, &RelayFrame::Pong);
+                send(&out, &RelayFrame::Pong);
             }
             RelayFrame::Open { tag, to } => {
                 let target: Option<Aid> = to.as_slice().try_into().ok().filter(|t| *t != aid);
@@ -422,7 +490,7 @@ fn session(
                     r.pipes.insert(pipe, (aid, t));
                     r.peers.get_mut(&t).unwrap().pipes.push(pipe);
                     r.peers.get_mut(&aid).unwrap().pipes.push(pipe);
-                    Some((pipe, r.peers[&t].writer.clone()))
+                    Some((pipe, r.peers[&t].out.clone()))
                 });
                 match opened {
                     Some((pipe, other)) => {
@@ -451,7 +519,7 @@ fn session(
                     .map(|(a, b)| if a == aid { b } else { a });
                 match other {
                     Some(to) => {
-                        let w = reg.lock().unwrap().peers.get(&to).map(|p| p.writer.clone());
+                        let w = reg.lock().unwrap().peers.get(&to).map(|p| p.out.clone());
                         match w {
                             Some(w) if send(&w, &RelayFrame::Data { pipe, bytes }) => {}
                             _ => {
@@ -472,7 +540,7 @@ fn session(
                     .copied()
                     .map(|(a, b)| if a == aid { b } else { a });
                 if let Some(to) = other
-                    && let Some(w) = reg.lock().unwrap().peers.get(&to).map(|p| p.writer.clone())
+                    && let Some(w) = reg.lock().unwrap().peers.get(&to).map(|p| p.out.clone())
                 {
                     send(&w, &RelayFrame::Close { pipe });
                 }
@@ -523,7 +591,7 @@ fn session(
             }
             RelayFrame::SpoolAck { ids } => {
                 let mut delivered: HashMap<Aid, Vec<u64>> = HashMap::new();
-                let writers: Vec<(Arc<Mutex<TcpStream>>, Vec<u64>)> = {
+                let writers: Vec<(Out, Vec<u64>)> = {
                     let mut r = reg.lock().unwrap();
                     if let Some(list) = r.spool.get_mut(&aid) {
                         list.retain(|s| {
@@ -542,7 +610,7 @@ fn session(
                     delivered
                         .into_iter()
                         .filter_map(|(from, messages)| {
-                            r.peers.get(&from).map(|p| (p.writer.clone(), messages))
+                            r.peers.get(&from).map(|p| (p.out.clone(), messages))
                         })
                         .collect()
                 };
@@ -560,7 +628,7 @@ fn session(
             _ => {}
         }
         for f in &reply {
-            if !send(&writer, f) {
+            if !send(&out, f) {
                 break;
             }
         }
@@ -582,7 +650,7 @@ fn session(
             None => true,
         }
     };
-    let _ = stream.shutdown(std::net::Shutdown::Both);
+    let _ = control.shutdown(std::net::Shutdown::Both);
     if !replaced {
         broadcast(&reg, &aid, &RelayFrame::Left(aid.to_vec()));
     }
@@ -590,10 +658,11 @@ fn session(
 
 /// Регистрация: `Hello` → `Challenge` → `Proof`; возвращает AID.
 fn register(
-    stream: &mut TcpStream,
-    dec: &mut nodus_protocol::framing::Decoder,
+    stream: &mut dyn nodus_protocol::tls::Wire,
+    dec: &mut framing::Decoder,
+    wake: (&TcpStream, &tls::Wake),
 ) -> Result<Aid, String> {
-    let (signed, root) = match read(stream, dec).map_err(|e| e.to_string())? {
+    let (signed, root) = match read(stream, dec, wake).map_err(|e| e.to_string())? {
         RelayFrame::Hello { signed, root } => (signed, root),
         f => return Err(format!("ждал Hello, получил {f:?}")),
     };
@@ -610,7 +679,7 @@ fn register(
     let mut wire = Vec::new();
     nodus_protocol::relay::encode(&RelayFrame::Challenge { nonce }, &mut wire)?;
     stream.write_all(&wire).map_err(|e| e.to_string())?;
-    match read(stream, dec).map_err(|e| e.to_string())? {
+    match read(stream, dec, wake).map_err(|e| e.to_string())? {
         RelayFrame::Proof { signature } => {
             nodus_protocol::verify_relay_proof(&signature, &hello, &nonce, &device_pk)
                 .map_err(|e| e.to_string())?;
@@ -621,16 +690,16 @@ fn register(
 }
 
 fn broadcast(reg: &Mutex<Registry>, except: &Aid, frame: &RelayFrame) {
-    let writers: Vec<Arc<Mutex<TcpStream>>> = {
+    let writers: Vec<Out> = {
         let r = reg.lock().unwrap();
         r.peers
             .iter()
             .filter(|(a, _)| *a != except)
-            .map(|(_, p)| p.writer.clone())
+            .map(|(_, p)| p.out.clone())
             .collect()
     };
     for w in writers {
-        send(&w, frame);
+        w.send(frame);
     }
 }
 
@@ -645,7 +714,7 @@ fn close_pipes(r: &mut Registry, aid: &Aid, pipes: &[u64]) {
             && let Some(p) = r.peers.get_mut(&to)
         {
             p.pipes.retain(|x| x != pipe);
-            send(&p.writer, &RelayFrame::Close { pipe: *pipe });
+            send(&p.out, &RelayFrame::Close { pipe: *pipe });
         }
     }
 }

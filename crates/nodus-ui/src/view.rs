@@ -589,14 +589,22 @@ fn settings_overlay<'a>(app: &'a App) -> El<'a> {
             ]
             .spacing(6.0),
             space::vertical().height(12.0),
-            sheet_label("Релей — для связи не из одной сети (адрес:порт)", p),
-            text_input("203.0.113.7:7100", &s.relay)
+            sheet_label("Релей — для связи не из одной сети (tls://адрес:порт)", p),
+            text_input("tls://203.0.113.7:7100", &s.relay)
                 .on_input(Message::SettingsRelay)
                 .on_submit(Message::SettingsRelaySave)
                 .size(13.0)
                 .padding(pad(8.0, 10.0, 8.0, 10.0))
                 .style(move |_, status| field_style(p)(status)),
             text(relay_status(app)).size(12.0).color(p.window_fg),
+            if s.relay_fp.is_empty() {
+                El::from(space::vertical().height(0.0))
+            } else {
+                text(format!("Отпечаток TLS релея: {}", s.relay_fp))
+                    .size(12.0)
+                    .color(p.window_sub_fg)
+                    .into()
+            },
             sheet_label(
                 "Порт для входящих (0 — не слушать; для прямой связи в сети)",
                 p

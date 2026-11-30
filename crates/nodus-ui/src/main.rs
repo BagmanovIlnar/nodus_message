@@ -272,8 +272,10 @@ fn check_address(address: &str) -> Result<String, String> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub name: String,
-    /// Адрес релея (ADR‑029), «адрес:порт»; пусто — выключен.
+    /// Адрес релея (ADR‑029), «[tls://]адрес:порт»; пусто — выключен.
     pub relay: String,
+    /// Закреплённый отпечаток сертификата TLS‑релея (ADR‑031).
+    pub relay_fp: String,
     /// Порт входящих соединений («0» — не слушать).
     pub port: String,
     /// Приходит из ядра ответом на `GetIdentity`.
@@ -481,6 +483,8 @@ pub struct App {
     pub my_address: String,
     /// Релей: подключён ли и адрес (`None` — не задан).
     pub relay: Option<(bool, String)>,
+    /// Закреплённый отпечаток TLS‑релея (ADR‑031).
+    pub relay_fp: String,
     /// `--connect` при заданном `--relay`: ждёт регистрации у релея, чтобы звонок пошёл через него.
     pub connect_after_relay: Option<String>,
     /// Наша ссылка приглашения (приходит после `StartListening`).
@@ -713,6 +717,7 @@ impl App {
             settings: args.settings.then(|| Settings {
                 name: String::new(),
                 relay: String::new(),
+                relay_fp: String::new(),
                 port: String::new(),
                 identity: None,
                 storage: None,
@@ -720,6 +725,7 @@ impl App {
             chat_menu: None,
             my_address: String::new(),
             relay: None,
+            relay_fp: String::new(),
             connect_after_relay: args.relay.as_ref().and(args.connect.as_ref()).cloned(),
             who: String::new(),
             banner: None,
@@ -1631,6 +1637,10 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 {
                     d.name = app.who.clone();
                 }
+                app.relay_fp = s.get("relay.fp").cloned().unwrap_or_default();
+                if let Some(set) = app.settings.as_mut() {
+                    set.relay_fp = app.relay_fp.clone();
+                }
                 if let Some(addr) = s.get("relay.address").filter(|a| !a.trim().is_empty())
                     && app.relay.as_ref().is_none_or(|(_, a)| a != addr)
                 {
@@ -1727,10 +1737,16 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 return task;
             }
             EventData::ConversationDeleted(id) => app.remove_chat(id),
-            EventData::SettingsChanged(key, _) => {
+            EventData::SettingsChanged(key, value) => {
                 // Имя уезжает в ссылку приглашения — пересобираем её.
                 if key == "profile.name" && !app.my_address.is_empty() {
                     return call(&app.engine, Command::GetInvite);
+                }
+                if key == "relay.fp" {
+                    app.relay_fp = value;
+                    if let Some(s) = app.settings.as_mut() {
+                        s.relay_fp = app.relay_fp.clone();
+                    }
                 }
             }
             EventData::Typing { conversation_id } => {
@@ -1986,6 +2002,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                         .relay
                         .as_ref()
                         .map_or_else(String::new, |(_, a)| a.clone()),
+                    relay_fp: app.relay_fp.clone(),
                     port: if app.my_address.is_empty() {
                         String::new()
                     } else {

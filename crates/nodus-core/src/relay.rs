@@ -1,20 +1,21 @@
 //! Клиент релея (ADR‑029): одно соединение к релею, по нему — каналы к другим
 //! AID. Канал для движка — такой же [`Stream`], как TCP-сокет: по нему идёт
-//! обычное рукопожатие ADR‑028 и MLS, релей видит только байты.
-//! Потоки: писатель (кадры движка + Ping по простою) и читатель (кадры релея →
-//! события движка и байты → каналы). Подпись вызова релея делает движок — ключ
-//! устройства из его потока не выходит.
+//! обычное рукопожатие ADR‑028 и MLS, релей видит только байты. Адрес с `tls://`
+//! — TLS с закреплением отпечатка сертификата (ADR‑031, [`nodus_protocol::tls`]).
+//! Один поток: ждёт сокет и будильник (`Wake`), читает кадры релея и попутно
+//! пишет кадры движка (+ Ping по простою) — TLS обслуживается одним потоком.
+//! Подпись вызова релея делает движок — ключ устройства из его потока не выходит.
 
 use crate::engine::Input;
 use crate::net::Stream;
-use nodus_protocol::RelayFrame;
-use nodus_protocol::framing::Decoder;
+use nodus_protocol::tls::{self, BoxWire};
+use nodus_protocol::{RelayFrame, framing};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Ping по простою: релей закрывает клиента без кадров на 90 с.
 const PING_EVERY: Duration = Duration::from_secs(30);
@@ -27,44 +28,95 @@ pub(crate) type PendingSinks = Arc<Mutex<HashMap<u64, Sender<Vec<u8>>>>>;
 /// Живое соединение с релеем (для движка).
 pub(crate) struct Link {
     /// Кадры к релею.
-    pub(crate) out: Sender<RelayFrame>,
+    pub(crate) out: Out,
     pub(crate) pending: PendingSinks,
     /// Клон сокета: `shutdown` рвёт соединение, когда релей меняют или выключают.
     pub(crate) control: TcpStream,
+    /// Отпечаток сертификата TLS‑релея (`None` — без TLS).
+    pub(crate) fingerprint: Option<[u8; 32]>,
 }
 
 impl Link {
     /// В спул релея: `to` заберёт, когда появится (ADR‑029, M4).
     pub(crate) fn store(&self, to: &[u8], message: i64, bytes: Vec<u8>) -> Result<(), ()> {
         self.out
-            .send(RelayFrame::Store {
+            .send(&RelayFrame::Store {
                 to: to.to_vec(),
                 message: message.max(0) as u64,
                 bytes,
             })
-            .map_err(|_| ())
+            .then_some(())
+            .ok_or(())
     }
 
     /// Записи спула получены и обработаны — можно удалить.
     pub(crate) fn spool_ack(&self, ids: Vec<u64>) {
-        let _ = self.out.send(RelayFrame::SpoolAck { ids });
+        self.out.send(&RelayFrame::SpoolAck { ids });
+    }
+}
+
+/// Очередь кадров к релею с будильником потока ввода‑вывода.
+#[derive(Clone)]
+pub(crate) struct Out {
+    tx: Sender<RelayFrame>,
+    wake: tls::Wake,
+}
+
+impl Out {
+    /// Кадр в очередь (поток релея ушёл — `false`).
+    pub(crate) fn send(&self, frame: &RelayFrame) -> bool {
+        if self.tx.send(frame.clone()).is_err() {
+            return false;
+        }
+        self.wake.knock();
+        true
+    }
+}
+
+/// `tls://адрес:порт` → (`host:порт`, TLS); иначе — как есть, без TLS.
+pub(crate) fn split_tls(address: &str) -> (String, bool) {
+    match address.strip_prefix("tls://") {
+        Some(rest) => (rest.to_owned(), true),
+        None => (address.to_owned(), false),
     }
 }
 
 /// Подключиться к релею; результат — событием (`RelayUp` / `RelayDown`).
-pub(crate) fn connect(address: String, generation: u64, tx: mpsc::Sender<Input>) {
+/// `pin` — закреплённый отпечаток сертификата (для `tls://`).
+pub(crate) fn connect(
+    address: String,
+    generation: u64,
+    pin: Option<[u8; 32]>,
+    tx: mpsc::Sender<Input>,
+) {
     std::thread::Builder::new()
         .name("nodus-relay-dial".into())
-        .spawn(move || match crate::engine::dial(&address) {
-            Ok(stream) => {
-                let link = start(stream, generation, tx.clone());
-                let _ = tx.send(Input::RelayUp { generation, link });
-            }
-            Err(e) => {
-                let _ = tx.send(Input::RelayDown {
-                    generation,
-                    reason: Some(crate::engine::human_io(&e)),
-                });
+        .spawn(move || {
+            let (hostport, use_tls) = split_tls(&address);
+            let host = hostport
+                .rsplit_once(':')
+                .map_or(hostport.as_str(), |(h, _)| h);
+            let r = crate::engine::dial(&hostport).and_then(|tcp| {
+                let _ = tcp.set_nodelay(true);
+                let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+                let control = tcp.try_clone()?;
+                if !use_tls {
+                    return Ok((Box::new(tcp) as BoxWire, control, None));
+                }
+                let (wire, fp) = tls::client(tcp, host, pin)?;
+                Ok((wire, control, Some(fp)))
+            });
+            match r {
+                Ok((stream, control, fingerprint)) => {
+                    let link = start(stream, control, fingerprint, generation, tx.clone());
+                    let _ = tx.send(Input::RelayUp { generation, link });
+                }
+                Err(e) => {
+                    let _ = tx.send(Input::RelayDown {
+                        generation,
+                        reason: Some(crate::engine::human_io(&e)),
+                    });
+                }
             }
         })
         .expect("не удалось запустить поток подключения к релею");
@@ -74,89 +126,78 @@ fn encode(frame: &RelayFrame, out: &mut Vec<u8>) -> io::Result<()> {
     nodus_protocol::relay::encode(frame, out).map_err(io::Error::other)
 }
 
-fn read(stream: &mut TcpStream, dec: &mut Decoder) -> io::Result<RelayFrame> {
-    let mut buf = [0u8; 16 * 1024];
-    loop {
-        if let Some(body) = dec.pop() {
-            return postcard::from_bytes(&body).map_err(io::Error::other);
-        }
-        let n = stream.read(&mut buf)?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "релей закрыл соединение",
-            ));
-        }
-        dec.feed(&buf[..n]).map_err(io::Error::other)?;
-    }
-}
-
-/// Потоки соединения; `Link` — движку.
-fn start(mut stream: TcpStream, generation: u64, tx: mpsc::Sender<Input>) -> Link {
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+/// Поток соединения; `Link` — движку.
+fn start(
+    stream: BoxWire,
+    control: TcpStream,
+    fingerprint: Option<[u8; 32]>,
+    generation: u64,
+    tx: mpsc::Sender<Input>,
+) -> Link {
     let pending: PendingSinks = Default::default();
-    let control = match stream.try_clone() {
-        Ok(c) => c,
-        Err(e) => {
-            // Сокет уходит в Link и закрывается вместе с ним
-            let _ = tx.send(Input::RelayDown {
-                generation,
-                reason: Some(e.to_string()),
-            });
-            return Link {
-                out: mpsc::channel().0,
-                pending,
-                control: stream,
-            };
-        }
-    };
-    let (out, rx) = mpsc::channel::<RelayFrame>();
-    if let Ok(mut writer) = stream.try_clone() {
-        std::thread::Builder::new()
-            .name("nodus-relay-write".into())
-            .spawn({
-                move || loop {
-                    let frame = match rx.recv_timeout(PING_EVERY) {
-                        Ok(f) => f,
-                        Err(mpsc::RecvTimeoutError::Timeout) => RelayFrame::Ping,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    };
-                    let mut wire = Vec::new();
-                    if encode(&frame, &mut wire).is_err() || writer.write_all(&wire).is_err() {
-                        break;
-                    }
-                }
-            })
-            .expect("не удалось запустить поток записи к релею");
-    }
-    let _ = stream.set_read_timeout(Some(IDLE));
+    let (out_tx, rx) = mpsc::channel::<RelayFrame>();
+    let wake = tls::Wake::pair().expect("труба‑будильник релея");
+    let out = Out { tx: out_tx, wake };
+    let _ = control.set_read_timeout(Some(tls::POLL));
+    let shutdown = control.try_clone().expect("клон сокета релея");
     std::thread::Builder::new()
-        .name("nodus-relay-read".into())
+        .name("nodus-relay-io".into())
         .spawn({
             let (pending, out) = (pending.clone(), out.clone());
-            move || reader(&mut stream, generation, tx, pending, out)
+            move || reader(stream, shutdown, generation, tx, pending, out, rx)
         })
-        .expect("не удалось запустить поток чтения релея");
+        .expect("не удалось запустить поток релея");
     Link {
         out,
         pending,
         control,
+        fingerprint,
     }
 }
 
 fn reader(
-    stream: &mut TcpStream,
+    mut stream: BoxWire,
+    control: TcpStream,
     generation: u64,
     tx: mpsc::Sender<Input>,
     pending: PendingSinks,
-    out: Sender<RelayFrame>,
+    out: Out,
+    queue: Receiver<RelayFrame>,
 ) {
-    let mut dec = Decoder::new();
+    let mut dec = framing::Decoder::new();
     let mut sinks: HashMap<u64, Sender<Vec<u8>>> = HashMap::new();
     let send = |i: Input| tx.send(i).is_err();
+    // Ping по простою, Pong ждём не дольше IDLE — иначе соединение умерло.
+    let mut ping_at = Instant::now() + PING_EVERY;
+    let mut pong_by = Instant::now() + IDLE;
     loop {
-        let frame = match read(stream, &mut dec) {
+        let frame = match tls::read_with(
+            stream.as_mut(),
+            &mut dec,
+            |b| postcard::from_bytes(b).map_err(io::Error::other),
+            || {
+                if Instant::now() > pong_by {
+                    let _ = control.shutdown(std::net::Shutdown::Both);
+                }
+                let mut wire = Vec::new();
+                match queue.try_recv() {
+                    Ok(f) => encode(&f, &mut wire).ok().map(|_| wire),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        if Instant::now() >= ping_at {
+                            ping_at = Instant::now() + PING_EVERY;
+                            encode(&RelayFrame::Ping, &mut wire).ok().map(|_| wire)
+                        } else {
+                            None
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        let _ = control.shutdown(std::net::Shutdown::Both);
+                        None
+                    }
+                }
+            },
+            Some((&control, &out.wake)),
+        ) {
             Ok(f) => f,
             Err(e) => {
                 crate::engine::trace(format!("релей: соединение закрыто: {e}"));
@@ -225,7 +266,7 @@ fn reader(
                     }
                 }
                 None => {
-                    let _ = out.send(RelayFrame::Close { pipe });
+                    out.send(&RelayFrame::Close { pipe });
                 }
             },
             RelayFrame::Close { pipe } => {
@@ -261,8 +302,8 @@ fn reader(
                     return;
                 }
             }
-            RelayFrame::Pong
-            | RelayFrame::Ping
+            RelayFrame::Pong => pong_by = Instant::now() + IDLE,
+            RelayFrame::Ping
             | RelayFrame::Hello { .. }
             | RelayFrame::Proof { .. }
             | RelayFrame::Open { .. }
@@ -278,7 +319,7 @@ pub(crate) struct PipeStream {
     rx: Option<Receiver<Vec<u8>>>,
     buf: Vec<u8>,
     pos: usize,
-    out: Sender<RelayFrame>,
+    out: Out,
 }
 
 impl PipeStream {
@@ -286,7 +327,7 @@ impl PipeStream {
     pub(crate) fn pair(
         pipe: u64,
         rx: Receiver<Vec<u8>>,
-        out: Sender<RelayFrame>,
+        out: Out,
     ) -> (Box<dyn Stream>, Box<dyn Stream>) {
         let reader = Box::new(PipeStream {
             pipe,
@@ -332,11 +373,12 @@ impl Write for PipeStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         for chunk in buf.chunks(nodus_protocol::RELAY_CHUNK) {
             self.out
-                .send(RelayFrame::Data {
+                .send(&RelayFrame::Data {
                     pipe: self.pipe,
                     bytes: chunk.to_vec(),
                 })
-                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "релей недоступен"))?;
+                .then_some(())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "релей недоступен"))?;
         }
         Ok(buf.len())
     }
@@ -350,7 +392,8 @@ impl Stream for PipeStream {
     fn shutdown(&self) -> io::Result<()> {
         // Двойной Close безвреден: релей молчит про неизвестный канал.
         self.out
-            .send(RelayFrame::Close { pipe: self.pipe })
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "релей недоступен"))
+            .send(&RelayFrame::Close { pipe: self.pipe })
+            .then_some(())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "релей недоступен"))
     }
 }
