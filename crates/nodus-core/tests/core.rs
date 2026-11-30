@@ -3202,3 +3202,58 @@ fn backup_export_and_restore_keep_history() {
         "история на месте"
     );
 }
+
+/// Звонок без соединения (Алиса перезапущена): не ошибка «не в сети», а
+/// «Соединение…» → дозвон по адресу из чата → звонок у обоих.
+#[test]
+fn call_dials_the_peer_before_ringing() {
+    let dir = fresh_dir("call-dial");
+    let (a, b) = (open_in(&dir, "a.db", 1), open_in(&dir, "b.db", 2));
+    let (mut ea, mut eb) = (a.subscribe(), b.subscribe());
+    names(&a, &b);
+    let url = invite(&b).0;
+    a.call_blocking(Command::Connect { target: url }).unwrap();
+    let (ca, _cb) = (secured(&mut ea), secured(&mut eb));
+    drop(ea);
+    drop(a);
+    let a = open_in(&dir, "a.db", 1);
+    let mut ea = a.subscribe();
+    a.call_blocking(Command::Call {
+        conversation_id: ca.id,
+    })
+    .unwrap();
+    let EventData::Call {
+        call: call_a,
+        state,
+        ..
+    } = wait_until(&mut ea, |d| matches!(d, EventData::Call { .. }))
+    else {
+        unreachable!()
+    };
+    assert_eq!(state, CallState::Dialing, "без соединения — сначала дозвон");
+    let EventData::Call {
+        call: call_b,
+        state: sb,
+        ..
+    } = wait_until(&mut eb, |d| matches!(d, EventData::Call { .. }))
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (call_b, sb),
+        (call_a, CallState::Ringing),
+        "у Боба — звонит"
+    );
+    let EventData::Call { state: sa, .. } = wait_until(&mut ea, |d| {
+        matches!(
+            d,
+            EventData::Call {
+                state: CallState::Outgoing,
+                ..
+            }
+        )
+    }) else {
+        unreachable!()
+    };
+    assert_eq!(sa, CallState::Outgoing, "у Алисы — «Звонок…» после дозвона");
+}

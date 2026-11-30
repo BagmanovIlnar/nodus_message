@@ -88,6 +88,9 @@ pub struct Attachment {
 /// Состояние звонка 1:1 (M8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CallState {
+    /// Соединения не было — дозваниваемся (релей, затем напрямую), звонок уйдёт
+    /// после рукопожатия.
+    Dialing,
     /// Мы позвонили, ждём ответа.
     Outgoing,
     /// Нам звонят.

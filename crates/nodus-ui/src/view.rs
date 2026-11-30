@@ -1673,6 +1673,7 @@ fn dot(color: Color) -> El<'static> {
 fn call_bar(call: &CallUi, p: Palette) -> El<'static> {
     let elapsed = voice::clock(call.since.elapsed().as_millis() as u32);
     let title = match call.state {
+        CallState::Dialing => "Соединение…",
         CallState::Ringing => "Входящий звонок",
         CallState::Outgoing => "Звонок…",
         CallState::Active => "Разговор",

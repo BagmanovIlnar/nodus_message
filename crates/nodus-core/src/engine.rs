@@ -1253,6 +1253,8 @@ struct Call {
 
 /// Звонок без ответа дольше этого — кладём трубку.
 const CALL_RING_TIMEOUT: Duration = Duration::from_secs(60);
+/// Соединения не было: столько ждём рукопожатия, потом «не дозвонились».
+const CALL_DIAL_TIMEOUT: Duration = Duration::from_secs(20);
 
 impl Core {
     /// Позвонить: ключ медиа — внутри MLS; кадры медиа — по соединению чата.
@@ -1267,28 +1269,47 @@ impl Core {
             .peer_aid
             .clone()
             .ok_or_else(|| Error::Invalid("нет собеседника".into()))?;
-        if self.conn_for(&peer).is_none() {
-            return Err(Error::Invalid("Собеседник не в сети".into()));
+        // Соединения нет — сначала дозвон (релей, затем напрямую); звонок уйдёт
+        // после рукопожатия (`call_dialing`). Как в TD: трубка сама соединяет.
+        let online = self.conn_for(&peer).is_some();
+        if !online {
+            let address = conv
+                .address
+                .as_deref()
+                .filter(|a| !a.is_empty())
+                .ok_or_else(|| {
+                    Error::Invalid(
+                        "Адрес собеседника неизвестен — попросите новое приглашение".into(),
+                    )
+                })?;
+            self.reach(&peer, Some(address), emit);
         }
         let id = self.now();
         let mut key = [0u8; 32];
         getrandom::fill(&mut key).map_err(|e| Error::Invalid(e.to_string()))?;
-        let group = GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default());
-        let offer = self.mls.encrypt(
-            &group,
-            &App::CallOffer {
-                id,
-                key: key.to_vec(),
-            },
-        )?;
-        self.send_to_aid(&peer, Frame::Mls(offer))?;
+        if online {
+            let group = GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default());
+            let offer = self.mls.encrypt(
+                &group,
+                &App::CallOffer {
+                    id,
+                    key: key.to_vec(),
+                },
+            )?;
+            self.send_to_aid(&peer, Frame::Mls(offer))?;
+        }
+        let state = if online {
+            CallState::Outgoing
+        } else {
+            CallState::Dialing
+        };
         self.calls.insert(
             id,
             Call {
                 conv: conversation_id,
                 peer,
                 key,
-                state: CallState::Outgoing,
+                state,
                 since: Instant::now(),
                 seq: 0,
             },
@@ -1296,8 +1317,43 @@ impl Core {
         emit(EventData::Call {
             call: id,
             conversation_id,
-            state: CallState::Outgoing,
+            state,
         });
+        Ok(())
+    }
+
+    /// Соединение с собеседником проверено — звонок, ждавший его, начинает звонить.
+    fn call_dialing(&mut self, aid: &[u8], emit: &mut impl FnMut(EventData)) -> Result<()> {
+        let ids: Vec<i64> = self
+            .calls
+            .iter()
+            .filter(|(_, c)| c.state == CallState::Dialing && c.peer == aid)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            let (conv, key) = {
+                let c = self.calls.get(&id).expect("есть");
+                (c.conv, c.key)
+            };
+            let conv = storage::conversation(&self.conn, conv)?
+                .ok_or_else(|| Error::NotFound(format!("чат {conv}")))?;
+            let group = GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default());
+            let offer = self.mls.encrypt(
+                &group,
+                &App::CallOffer {
+                    id,
+                    key: key.to_vec(),
+                },
+            )?;
+            self.send_to_aid(aid, Frame::Mls(offer))?;
+            let c = self.calls.get_mut(&id).expect("есть");
+            (c.state, c.since) = (CallState::Outgoing, Instant::now());
+            emit(EventData::Call {
+                call: id,
+                conversation_id: conv.id,
+                state: CallState::Outgoing,
+            });
+        }
         Ok(())
     }
 
@@ -3333,6 +3389,8 @@ impl Core {
         if first {
             self.online(conv, true, emit);
             self.flush(conv, emit)?;
+            // Звонок, который ждал соединения, — теперь звонит.
+            self.call_dialing(&conv.peer_aid.clone().expect("личный чат"), emit)?;
             // Дочитать вложения, оборванные прошлым соединением.
             self.pull_files(conv, conn_id, None)?;
             // Общие группы: коммиты и недоставленное — опоздавшему.
@@ -3701,6 +3759,19 @@ impl Core {
             .collect();
         for id in unanswered {
             self.call_end(id, true, emit);
+        }
+        // Дозвон не сложился за 20 с — «не дозвонились», собеседнику говорить нечего.
+        let unreachable: Vec<i64> = self
+            .calls
+            .iter()
+            .filter(|(_, c)| c.state == CallState::Dialing && c.since.elapsed() > CALL_DIAL_TIMEOUT)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in unreachable {
+            emit(EventData::Notice(
+                "Не дозвонились: собеседник не в сети — попробуйте позже".into(),
+            ));
+            self.call_end(id, false, emit);
         }
         // Прямые соединения без кадров дольше 30 с — Ping внутри MLS; без Pong 90 с — мертво.
         let (mut probe, mut dead) = (Vec::new(), Vec::new());
