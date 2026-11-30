@@ -1999,8 +1999,13 @@ fn message_list<'a>(app: &'a App) -> El<'a> {
             },
             message_row,
         );
-        // `msg-<id>` — цель перехода из поиска.
-        list = list.push(container(row).id(Id::from(format!("msg-{}", m.id))));
+        // `msg-<id>` — цель перехода из поиска. Ширина — на всю колонку: иначе
+        // распорка перед своей бабблой схлопывается и всё прижимается влево.
+        list = list.push(
+            container(row)
+                .width(Length::Fill)
+                .id(Id::from(format!("msg-{}", m.id))),
+        );
     }
     scrollable(
         container(list)
@@ -2083,7 +2088,9 @@ fn message_row(row: &RowKey) -> El<'static> {
         .spacing(8.0)
         .align_y(Vertical::Bottom)
         .padding(pad(if row.first { 6.0 } else { 1.0 }, 16.0, 0.0, 16.0));
-    if m.out() {
+    // Своё — справа, как в TD; в «Избранном» — слева, как заметки себе.
+    let mine = m.out() && m.conversation_id != nodus_core::SAVED_ID;
+    if mine {
         line = line
             .push(space::horizontal().width(Length::Fill))
             .push(bubble_col);

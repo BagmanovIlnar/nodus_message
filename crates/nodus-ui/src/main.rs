@@ -1507,7 +1507,9 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             Reply::Invite(url) => {
                 // Скриптам-demo: ссылка в stdout (`NODUS_PRINT_INVITE=1`).
                 if std::env::var_os("NODUS_PRINT_INVITE").is_some() {
+                    // В файл stdout буферизуется — сливаем, чтобы скрипты не ждали.
                     println!("{url}");
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
                 }
                 app.qr = iced::widget::qr_code::Data::new(url.as_bytes()).ok();
                 app.invite = Some(url);
