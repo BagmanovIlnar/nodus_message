@@ -462,6 +462,23 @@ fn settings_overlay<'a>(app: &'a App) -> El<'a> {
                 .padding(pad(8.0, 10.0, 8.0, 10.0))
                 .style(move |_, status| field_style(p)(status)),
             text(relay_status(app)).size(12.0).color(p.window_fg),
+            sheet_label(
+                "Порт для входящих (0 — не слушать; для прямой связи в сети)",
+                p
+            ),
+            text_input("4881", &s.port)
+                .on_input(Message::SettingsPort)
+                .on_submit(Message::SettingsPortSave)
+                .size(13.0)
+                .padding(pad(8.0, 10.0, 8.0, 10.0))
+                .style(move |_, status| field_style(p)(status)),
+            text(if app.my_address.is_empty() {
+                "Входящие не принимаются: собеседники звонят только через релей".to_owned()
+            } else {
+                format!("Сейчас слушаем {}", app.my_address)
+            })
+            .size(12.0)
+            .color(p.window_fg),
             sheet_label("Ваш ID — как вас найти", p),
             copy_row(
                 p,

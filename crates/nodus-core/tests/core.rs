@@ -2898,3 +2898,68 @@ fn group_admins_are_signed_inside_mls() {
     assert_eq!(admin_of(&b, gb.id), ["Боб"]);
     let _ = ec;
 }
+
+/// Экран сети (M3): порт входящих из настроек — слушаем сразу, «0» — перестаём,
+/// снова порт — снова слушаем; приглашение носит актуальный адрес.
+#[test]
+fn network_port_setting_listens_and_stops() {
+    let dir = fresh_dir("net-port");
+    let e = open_in(&dir, "a.db", 1);
+    let mut rx = e.subscribe();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    e.call_blocking(Command::SetSetting {
+        key: "net.port".into(),
+        value: port.to_string(),
+    })
+    .unwrap();
+    let EventData::Listening(address) =
+        wait_until(&mut rx, |d| matches!(d, EventData::Listening(_)))
+    else {
+        unreachable!()
+    };
+    assert_eq!(address, format!("localhost:{port}"));
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(),
+        "слушаем"
+    );
+    let Reply::Settings(s) = e.call_blocking(Command::GetSettings).unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(
+        s.get("net.port").map(String::as_str),
+        Some(port.to_string().as_str())
+    );
+    // 0 — не слушать.
+    e.call_blocking(Command::SetSetting {
+        key: "net.port".into(),
+        value: "0".into(),
+    })
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "слушатель не закрыт");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        e.call_blocking(Command::GetInvite).is_err(),
+        "без слушателя приглашения нет"
+    );
+    // Снова порт — снова слушаем.
+    e.call_blocking(Command::SetSetting {
+        key: "net.port".into(),
+        value: port.to_string(),
+    })
+    .unwrap();
+    wait_until(&mut rx, |d| matches!(d, EventData::Listening(_)));
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(),
+        "снова слушаем"
+    );
+}

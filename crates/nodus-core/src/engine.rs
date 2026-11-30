@@ -289,6 +289,8 @@ pub enum EventData {
         connected: bool,
         address: String,
     },
+    /// Слушаем входящие по `address` (порт из настроек или `StartListening`).
+    Listening(String),
 }
 
 /// То, что попадает в поток движка.
@@ -409,6 +411,10 @@ const FILE_WINDOW: u64 = 512 * 1024;
 const MAX_ATTEMPTS: i64 = 4;
 /// Как часто движок смотрит, не настал ли срок повтора.
 const RETRY_POLL: Duration = Duration::from_millis(500);
+/// Простой соединения дольше этого — Ping внутри MLS (как релей), нет Pong
+/// дольше `KEEPALIVE_DEAD` — считаем соединение мёртвым (сон, смена сети).
+const KEEPALIVE_EVERY: Duration = Duration::from_secs(30);
+const KEEPALIVE_DEAD: Duration = Duration::from_secs(90);
 
 /// Последний дескриптор закрыт — движок останавливается, соединения рвутся.
 impl Drop for Handle {
@@ -956,6 +962,18 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
             if key == "relay.address" {
                 c.set_relay(&value, emit);
             }
+            if key == "net.port" {
+                // Порт входящих из настроек (M3): 0 — не слушать, иначе — слушать.
+                let port: u16 = value.trim().parse().unwrap_or(0);
+                if port != c.port {
+                    c.unlisten();
+                    if port > 0
+                        && let Ok(address) = c.listen(port)
+                    {
+                        emit(EventData::Listening(address));
+                    }
+                }
+            }
             emit(EventData::SettingsChanged(key, value));
             Reply::Setting
         }
@@ -1034,6 +1052,9 @@ struct Conn {
     /// тогда ему уходят сообщения и «в сети».
     verified: bool,
     ping: Option<i64>,
+    /// Последний кадр в любую сторону и момент отправки Ping.
+    last: Instant,
+    ping_at: Option<Instant>,
     /// Мы выдали KeyPackage тому, с кем у нас ещё не было группы; если он тоже
     /// нам позвонил, у каждой стороны выйдет своя — победит меньший id.
     duel: bool,
@@ -1213,6 +1234,20 @@ impl Core {
         Ok(self.my_address())
     }
 
+    /// Закрыть слушатель (порт в настройках сменили или обнулили).
+    fn unlisten(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        if let Some(addr) = self.listener.take() {
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+        }
+        if let Some(thread) = self.accept_thread.take() {
+            let _ = thread.join();
+        }
+        self.port = 0;
+    }
+
     fn my_address(&self) -> String {
         format!("localhost:{}", self.port)
     }
@@ -1266,6 +1301,8 @@ impl Core {
                 fresh_asked: false,
                 verified: false,
                 ping: None,
+                last: Instant::now(),
+                ping_at: None,
                 duel: false,
                 superseded: false,
             },
@@ -1979,6 +2016,7 @@ impl Core {
                 let conn = self.conns.get_mut(&conn_id).expect("проверили выше");
                 if conn.ping == Some(n) {
                     conn.ping = None;
+                    conn.ping_at = None;
                     self.verified(conn_id, &conv, emit)?;
                 }
             }
@@ -1994,6 +2032,9 @@ impl Core {
         frame: Frame,
         emit: &mut impl FnMut(EventData),
     ) -> Result<()> {
+        if let Some(conn) = self.conns.get_mut(&conn_id) {
+            conn.last = Instant::now();
+        }
         let result = self.frame_inner(conn_id, frame, emit);
         if result.is_err() {
             self.closed(conn_id, emit);
@@ -2864,6 +2905,7 @@ impl Core {
             .conns
             .get_mut(&conn_id)
             .ok_or_else(|| Error::Net("соединение закрыто".into()))?;
+        conn.last = Instant::now();
         net::write(&mut conn.writer, &frame).map_err(net_err)
     }
 
@@ -2908,7 +2950,9 @@ impl Core {
         let group = GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default());
         let n = self.now();
         let ping = self.mls.encrypt(&group, &App::Ping { n })?;
-        self.conns.get_mut(&conn_id).expect("соединение есть").ping = Some(n);
+        let conn = self.conns.get_mut(&conn_id).expect("соединение есть");
+        conn.ping = Some(n);
+        conn.ping_at = Some(Instant::now());
         self.send(conn_id, Frame::Mls(ping))
     }
 
@@ -3260,6 +3304,27 @@ impl Core {
             trace(format!(
                 "соединение {id}: рукопожатие не завершилось за 15 с"
             ));
+            self.closed(id, emit);
+        }
+        // Прямые соединения без кадров дольше 30 с — Ping внутри MLS; без Pong 90 с — мертво.
+        let (mut probe, mut dead) = (Vec::new(), Vec::new());
+        for (id, c) in self.conns.iter() {
+            if !c.verified || c.superseded {
+                continue;
+            }
+            if c.ping.is_none() && c.last.elapsed() > KEEPALIVE_EVERY {
+                probe.push(*id);
+            } else if c.ping.is_some() && c.ping_at.is_some_and(|t| t.elapsed() > KEEPALIVE_DEAD) {
+                dead.push(*id);
+            }
+        }
+        for id in probe {
+            if let Some(conv) = self.conv_of(id)? {
+                let _ = self.challenge(id, &conv);
+            }
+        }
+        for id in dead {
+            trace(format!("соединение {id}: нет ответа 90 с — закрываем"));
             self.closed(id, emit);
         }
         // Релей: регистрация не завершилась — заново; пропало — переподключение по таймеру.

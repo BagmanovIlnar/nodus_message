@@ -144,6 +144,9 @@ pub enum Message {
     SettingsRelay(String),
     /// Адрес релея сохраняется по Enter: подключаться на каждую букву нельзя.
     SettingsRelaySave,
+    SettingsPort(String),
+    /// Порт — по Enter.
+    SettingsPortSave,
     SettingsCopy(String),
     /// Правый клик по чату в списке: закрепить, без звука, удалить.
     ChatMenu(i64),
@@ -237,6 +240,8 @@ pub struct Settings {
     pub name: String,
     /// Адрес релея (ADR‑029), «адрес:порт»; пусто — выключен.
     pub relay: String,
+    /// Порт входящих соединений («0» — не слушать).
+    pub port: String,
     /// Приходит из ядра ответом на `GetIdentity`.
     pub identity: Option<nodus_core::IdentityInfo>,
 }
@@ -604,6 +609,7 @@ impl App {
             settings: args.settings.then(|| Settings {
                 name: String::new(),
                 relay: String::new(),
+                port: String::new(),
                 identity: None,
             }),
             chat_menu: None,
@@ -1438,6 +1444,15 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 {
                     app.relay = Some((app.relay.as_ref().is_some_and(|(c, _)| *c), addr.clone()));
                 }
+                // Порт входящих из настроек — слушать с самого старта (M3).
+                if app.my_address.is_empty()
+                    && let Some(port) = s
+                        .get("net.port")
+                        .and_then(|v| v.trim().parse::<u16>().ok())
+                        .filter(|p| *p > 0)
+                {
+                    return call(&app.engine, Command::StartListening { port });
+                }
             }
             Reply::Listening(address) => {
                 trace(format!("мой адрес {address}"));
@@ -1564,6 +1579,19 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 }
             }
             EventData::Failed(text) | EventData::Notice(text) => app.banner = Some(text),
+            EventData::Listening(address) => {
+                trace(format!("мой адрес {address}"));
+                app.my_address = address;
+                if let Some(s) = app.settings.as_mut() {
+                    s.port = app
+                        .my_address
+                        .rsplit(':')
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                }
+                return call(&app.engine, Command::GetInvite);
+            }
             EventData::Relay { connected, address } => {
                 trace(format!("релей: {connected} {address}"));
                 app.relay = (!address.is_empty()).then_some((connected, address));
@@ -1720,6 +1748,15 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                         .relay
                         .as_ref()
                         .map_or_else(String::new, |(_, a)| a.clone()),
+                    port: if app.my_address.is_empty() {
+                        String::new()
+                    } else {
+                        app.my_address
+                            .rsplit(':')
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned()
+                    },
                     identity: None,
                 });
                 return call(&app.engine, Command::GetIdentity);
@@ -1759,6 +1796,28 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 Command::SetSetting {
                     key: "relay.address".into(),
                     value: addr,
+                },
+            );
+        }
+        Message::SettingsPort(port) => {
+            if let Some(s) = app.settings.as_mut() {
+                s.port = port
+                    .chars()
+                    .filter(|c| c.is_ascii_digit())
+                    .take(5)
+                    .collect();
+            }
+        }
+        Message::SettingsPortSave => {
+            let port = app
+                .settings
+                .as_ref()
+                .map_or_else(String::new, |s| s.port.trim().to_owned());
+            return call(
+                &app.engine,
+                Command::SetSetting {
+                    key: "net.port".into(),
+                    value: port,
                 },
             );
         }
