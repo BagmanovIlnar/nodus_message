@@ -206,6 +206,9 @@ pub fn parse_fp(hex: &str) -> Option<[u8; 32]> {
         .filter(|c| !c.is_whitespace())
         .map(|c| c.to_ascii_lowercase())
         .collect();
+    if clean.len() != 64 {
+        return None;
+    }
     let bytes: Vec<u8> = (0..32)
         .map(|i| u8::from_str_radix(&clean[i * 2..i * 2 + 2], 16).ok())
         .collect::<Option<_>>()?;
@@ -399,6 +402,8 @@ mod tests {
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof
         ));
         assert_eq!(hex_fp(&fp).split(' ').count(), 8);
+        assert_eq!(parse_fp(&hex_fp(&fp)), Some(fp));
+        assert_eq!(parse_fp(""), None);
         // Закреплён другой — не соединяемся (сервер с иным сертификатом).
         let other = server_config(&Identity::generate().unwrap()).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
