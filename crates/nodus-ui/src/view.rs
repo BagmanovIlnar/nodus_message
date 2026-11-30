@@ -3,6 +3,7 @@
 use crate::CallUi;
 use crate::Thumb;
 use crate::demo::{self, Chat, groups_with};
+use crate::i18n::tr;
 use crate::theme::{self, Palette};
 use crate::{App, DIALOG_TARGET, EDITOR, FIND, MESSAGES, Menu, Message, Search};
 use iced::alignment::Vertical;
@@ -11,8 +12,22 @@ use iced::widget::progress_bar;
 use iced::widget::text::{Rich, Span};
 use iced::widget::{
     Column, Id, Stack, button, column, container, image, lazy, mouse_area, qr_code, rich_text, row,
-    scrollable, space, span, stack, svg, text, text_editor, text_input,
+    scrollable, space, span, stack, svg, text_editor,
 };
+use iced::widget::{text as iced_text, text_input as iced_text_input};
+
+/// Текст с переводом: статические надписи интерфейса идут через словарь `i18n`.
+fn text<'a>(s: impl Into<String>) -> iced::widget::Text<'a> {
+    iced_text(tr(&s.into()))
+}
+
+/// Поле ввода с переведённым подсказкой‑заполнителем.
+fn text_input<'a>(
+    placeholder: &str,
+    value: &str,
+) -> iced::widget::TextInput<'a, Message, iced::Theme, iced::Renderer> {
+    iced_text_input(&tr(placeholder), value)
+}
 use iced::{
     Alignment, Background, Border, Color, ContentFit, Element, Length, Padding, Shadow, Vector,
     keyboard,
@@ -383,16 +398,20 @@ fn sheet_button_colored(
 }
 
 /// Поле ввода в окне.
-fn field_style(p: Palette) -> impl Fn(text_input::Status) -> text_input::Style {
-    move |status: text_input::Status| text_input::Style {
+fn field_style(
+    p: Palette,
+) -> impl Fn(iced::widget::text_input::Status) -> iced::widget::text_input::Style {
+    move |status: iced::widget::text_input::Status| iced::widget::text_input::Style {
         background: p.window_bg_over.into(),
         border: Border::default()
             .rounded(6.0)
-            .width(if matches!(status, text_input::Status::Focused { .. }) {
-                1.5
-            } else {
-                0.0
-            })
+            .width(
+                if matches!(status, iced::widget::text_input::Status::Focused { .. }) {
+                    1.5
+                } else {
+                    0.0
+                },
+            )
             .color(p.accent),
         icon: p.window_sub_fg,
         placeholder: p.window_sub_fg,
@@ -515,6 +534,13 @@ fn settings_overlay<'a>(app: &'a App) -> El<'a> {
             p.window_fg
         }
     };
+    let active_lang = |en: bool, app: &App| {
+        if en == app.lang_en {
+            p.accent
+        } else {
+            p.window_fg
+        }
+    };
     // Окно выше экрана не растёт: лист прокручивается.
     let card = container(scrollable(
         column![
@@ -532,6 +558,19 @@ fn settings_overlay<'a>(app: &'a App) -> El<'a> {
             row![
                 sheet_button_colored("День", p, active(false), Message::SetTheme(false)),
                 sheet_button_colored("Ночь", p, active(true), Message::SetTheme(true)),
+                space::horizontal(),
+                sheet_button_colored("Русский", p, active_lang(false, app), Message::SetLang(false)),
+                sheet_button_colored("English", p, active_lang(true, app), Message::SetLang(true)),
+                sheet_button_colored(
+                    if app.dnd {
+                        "Не беспокоить: вкл"
+                    } else {
+                        "Не беспокоить: выкл"
+                    },
+                    p,
+                    active(app.dnd),
+                    Message::ToggleDnd,
+                ),
             ]
             .spacing(6.0),
             space::vertical().height(12.0),
@@ -1398,7 +1437,7 @@ fn search_field(app: &App) -> El<'_> {
         .on_input(Message::Search)
         .size(13.0)
         .padding(pad(8.0, 34.0, 8.0, 34.0))
-        .style(move |_, _| text_input::Style {
+        .style(move |_, _| iced::widget::text_input::Style {
             background: p.window_bg_over.into(),
             border: Border::default().rounded(18.0),
             icon: p.window_sub_fg,
@@ -1875,7 +1914,7 @@ fn find_bar<'a>(app: &'a App, s: &'a Search) -> El<'a> {
         .on_input(Message::FindInput)
         .size(13.0)
         .padding(pad(8.0, 34.0, 8.0, 34.0))
-        .style(move |_, _| text_input::Style {
+        .style(move |_, _| iced::widget::text_input::Style {
             background: p.window_bg_over.into(),
             border: Border::default().rounded(18.0),
             icon: p.window_sub_fg,

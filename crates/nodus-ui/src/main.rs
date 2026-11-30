@@ -3,6 +3,7 @@
 
 mod audio;
 mod demo;
+mod i18n;
 mod theme;
 mod view;
 
@@ -139,6 +140,10 @@ pub enum Message {
     Scrolled(iced::widget::scrollable::Viewport),
     ScrollToEnd,
     ToggleTheme,
+    /// «Не беспокоить»: без тостов и обращения внимания ОС.
+    ToggleDnd,
+    /// Язык интерфейса: `true` — английский.
+    SetLang(bool),
     /// Кнопки «День» / «Ночь» в настройках.
     SetTheme(bool),
     /// Положение курсора в окне — меню сообщения открывается под ним.
@@ -420,6 +425,10 @@ fn command(conv: i64, core: bool, c: &Change) -> Option<Command> {
 
 pub struct App {
     pub night: bool,
+    /// Английский интерфейс (`ui.lang = en`); словарь — `i18n`.
+    pub lang_en: bool,
+    /// Язык задан `--lang` или переключён в окне — настройку из базы не применять.
+    pub lang_forced: bool,
     /// Тему задаёт `--night`, а не настройка из базы.
     pub theme_forced: bool,
     pub chats: Vec<Chat>,
@@ -479,6 +488,10 @@ pub struct App {
     pub who: String,
     /// Ошибка подключения или отправки — над сообщениями, пока не закроют.
     pub banner: Option<String>,
+    /// Окно в фокусе (иначе новые сообщения — тостом и значком в доке).
+    pub focused: bool,
+    /// «Не беспокоить» (настройка `notifications.dnd`).
+    pub dnd: bool,
     /// Чат, который появится после подключения, открыть сразу.
     open_new: bool,
     shot: Option<Shot>,
@@ -564,6 +577,8 @@ struct Args {
     /// Восстановить профиль из копии (с `--passphrase`) и выйти.
     restore: Option<PathBuf>,
     passphrase: Option<String>,
+    /// Язык интерфейса на этот запуск (`ru`/`en`), иначе — настройка `ui.lang`.
+    lang: Option<String>,
 }
 
 fn parse_args() -> Args {
@@ -581,6 +596,7 @@ fn parse_args() -> Args {
         match key {
             "--stress" => args.stress = value().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--night" => args.night = true,
+            "--lang" => args.lang = value(),
             "--demo" => args.demo = true,
             "--port" => args.port = value().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--name" => args.name = value(),
@@ -637,6 +653,8 @@ impl App {
         let (width, height) = args.size.map_or((800.0, 600.0), |s| (s.width, s.height));
         Self {
             night: args.night,
+            lang_en: args.lang.as_deref() == Some("en"),
+            lang_forced: args.lang.is_some(),
             theme_forced: args.night,
             selected: args.chat.min(chats.len() - 1),
             show_chat: args.chat > 0,
@@ -704,6 +722,8 @@ impl App {
             connect_after_relay: args.relay.as_ref().and(args.connect.as_ref()).cloned(),
             who: String::new(),
             banner: None,
+            focused: true,
+            dnd: false,
             open_new: args.connect.is_some(),
             shot: args.shot.clone().map(|path| Shot {
                 path,
@@ -1007,13 +1027,44 @@ impl App {
         if mark {
             chat.read_up_to = m.id;
         }
+        // Чужое сообщение не на виду: тост в приложении и значок в доке/на панели
+        // (`request_user_attention`) — если чат не без звука и не «не беспокоить».
+        let notify = !m.out()
+            && !mark
+            && !chat.muted
+            && !self.dnd
+            && chat.id != SAVED_ID
+            && !m.text.is_empty();
+        let title = chat.title.clone();
         let conversation_id = chat.id;
+        if notify {
+            self.banner = Some(format!(
+                "Новое сообщение · {title}: {}",
+                m.text
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(60)
+                    .collect::<String>()
+            ));
+        }
         let read = if mark {
             call(&self.engine, Command::MarkRead { conversation_id })
         } else {
             Task::none()
         };
-        Task::batch([thumb, read])
+        let attention = if notify && !self.focused {
+            iced::window::latest().and_then(|id| {
+                iced::window::request_user_attention(
+                    id,
+                    Some(iced::window::UserAttention::Informational),
+                )
+            })
+        } else {
+            Task::none()
+        };
+        Task::batch([thumb, read, attention])
     }
 
     /// Сообщение удалено — в чате, в «ожидающих», в закрепе и в режимах композера.
@@ -1450,6 +1501,28 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::ToggleTheme => {
             return update(app, Message::SetTheme(!app.night));
         }
+        Message::SetLang(en) => {
+            app.lang_en = en;
+            app.lang_forced = true;
+            i18n::set_en(en);
+            return call(
+                &app.engine,
+                Command::SetSetting {
+                    key: "ui.lang".into(),
+                    value: if en { "en" } else { "ru" }.into(),
+                },
+            );
+        }
+        Message::ToggleDnd => {
+            app.dnd = !app.dnd;
+            return call(
+                &app.engine,
+                Command::SetSetting {
+                    key: "notifications.dnd".into(),
+                    value: if app.dnd { "1" } else { "0" }.into(),
+                },
+            );
+        }
         Message::SetTheme(night) => {
             app.night = night;
             app.theme_forced = true;
@@ -1462,7 +1535,9 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             );
         }
         Message::Window(event) => match event {
+            window::Event::Focused => app.focused = true,
             window::Event::Unfocused => {
+                app.focused = false;
                 let i = app.selected;
                 return app.store_draft(i);
             }
@@ -1543,6 +1618,11 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             Reply::Settings(s) => {
                 if !app.theme_forced {
                     app.night = s.get("theme").is_some_and(|v| v == "night");
+                }
+                app.dnd = s.get("notifications.dnd").is_some_and(|v| v == "1");
+                if !app.lang_forced {
+                    app.lang_en = s.get("ui.lang").is_some_and(|v| v == "en");
+                    i18n::set_en(app.lang_en);
                 }
                 app.who = s.get("profile.name").cloned().unwrap_or_default();
                 if let Some(d) = app.dialog.as_mut()
@@ -2820,6 +2900,7 @@ fn main() -> iced::Result {
     iced::application(
         move || {
             let mut app = App::new(&args, engine.clone());
+            i18n::set_en(app.lang_en);
             // `--attach=<файл>` (можно несколько — альбом): в открытый чат сразу.
             let attach = Task::batch(
                 args.attach
