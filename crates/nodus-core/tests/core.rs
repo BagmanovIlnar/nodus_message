@@ -59,6 +59,7 @@ fn migrations_apply_backup_and_checksum() {
         "members",
         "receipts",
         "group_commits",
+        "peer_devices",
     ] {
         assert!(tables(&conn).contains(&t.to_string()), "нет таблицы {t}");
     }
@@ -70,6 +71,7 @@ fn migrations_apply_backup_and_checksum() {
             "groups",
             "identity",
             "initial",
+            "peer_devices",
             "peers",
             "reactions",
             "requests_forward",
@@ -97,7 +99,7 @@ fn migrations_apply_backup_and_checksum() {
         .execute_batch(
             "DROP TABLE files; DROP TABLE devices; DROP TABLE identity;
              DROP TABLE members; DROP TABLE receipts; DROP TABLE group_commits;
-             DROP TABLE reactions;
+             DROP TABLE reactions; DROP TABLE peer_devices;
              DROP INDEX messages_remote;
              ALTER TABLE messages DROP COLUMN sender_aid;
              ALTER TABLE messages DROP COLUMN read_ack;
@@ -109,7 +111,7 @@ fn migrations_apply_backup_and_checksum() {
              ALTER TABLE conversations DROP COLUMN accepted;
              ALTER TABLE messages DROP COLUMN forwarded_from;
              DELETE FROM refinery_schema_history
-                 WHERE name IN ('admins', 'groups', 'identity', 'trust', 'requests_forward', 'files', 'reactions');",
+                 WHERE name IN ('admins', 'groups', 'identity', 'trust', 'requests_forward', 'files', 'reactions', 'peer_devices');",
         )
         .unwrap();
     drop(open(&path, &key).unwrap());
@@ -125,7 +127,7 @@ fn migrations_apply_backup_and_checksum() {
     assert!(columns(&conn).contains(&"trust".to_string()));
     assert!(columns(&conn).contains(&"accepted".to_string()));
     assert!(tables(&conn).contains(&"members".to_string()));
-    assert_eq!(history(&conn).len(), 9);
+    assert_eq!(history(&conn).len(), 10);
 
     // Контрольная сумма применённой миграции не сошлась — база не открывается.
     conn.execute(
@@ -3974,4 +3976,90 @@ fn process_kill_midway_delivers_exactly_once() {
         drop((a, b));
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+/// Второе устройство Боба — тот же корневой ключ, свежий ключ устройства
+/// (`adopt_root`). Оно приходит по приглашению Алисы: она добавляет его лист в
+/// уже существующий диалог (Боб №1 остаётся), запоминает устройство и
+/// предупреждает; оба устройства получают сообщения, и пока одно из них в сети —
+/// аккаунт «в сети».
+#[test]
+fn second_device_of_contact_joins_the_existing_dialog() {
+    let dir = fresh_dir("devices");
+    let a = open_in(&dir, "a.db", 1);
+    let b = open_in(&dir, "b.db", 2);
+    names(&a, &b);
+    let (mut ea, mut eb) = (a.subscribe(), b.subscribe());
+    let addr_a = listening(&a);
+    let _addr_b = listening(&b);
+    let (url, _) = invite(&a);
+    let Reply::Ok = b
+        .call_blocking(Command::Connect {
+            target: url.clone(),
+        })
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    let conv_b = secured(&mut eb);
+    let conv_a = secured(&mut ea);
+    assert_eq!(conv_a.group_id, conv_b.group_id, "одна группа на диалог");
+
+    // Боб №2: новая база, корень Боба.
+    let root: Vec<u8> = raw(&dir.join("b.db"), &[2; 32])
+        .query_row("SELECT root_sk FROM identity", [], |r| r.get(0))
+        .unwrap();
+    let root: [u8; 32] = root.try_into().unwrap();
+    drop(Storage::open_with_key(dir.join("b2.db").to_str().unwrap(), &[3; 32]).unwrap());
+    Identity::adopt_root(&raw(&dir.join("b2.db"), &[3; 32]), &root).unwrap();
+    let b2 = open_in(&dir, "b2.db", 3);
+    assert_ne!(listening(&b2), addr_a);
+    let (mut ea2, mut eb2) = (a.subscribe(), b2.subscribe());
+    let Reply::Ok = b2
+        .call_blocking(Command::Connect {
+            target: url.clone(),
+        })
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    // Алиса: новое устройство Боба — в тот же диалог, с предупреждением.
+    let notice = wait_until(&mut ea2, |d| matches!(d, EventData::Notice(_)));
+    assert!(
+        matches!(&notice, EventData::Notice(n) if n.contains("новое устройство")),
+        "{notice:?}"
+    );
+    let conv_b2 = secured(&mut eb2);
+    assert_eq!(conv_b2.group_id, conv_a.group_id, "Боб №2 в той же группе");
+    let devices: usize = raw(&dir.join("a.db"), &[1; 32])
+        .query_row("SELECT count(*) FROM peer_devices", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(devices, 2);
+    let info = contact(&a, conv_a.id);
+    assert_eq!(
+        info.device,
+        short_id(conv_a.peer_device.as_deref().unwrap()),
+        "при знакомстве — первое"
+    );
+
+    // Сообщение Алисы приходит обоим устройствам Боба.
+    send(&a, conv_a.id, "всем устройствам");
+    let got = |rx: &mut tokio::sync::broadcast::Receiver<Event>| match wait_until(
+        rx,
+        |d| matches!(d, EventData::MessageAdded(m) if m.text == "всем устройствам"),
+    ) {
+        EventData::MessageAdded(m) => m,
+        _ => unreachable!(),
+    };
+    got(&mut eb);
+    got(&mut eb2);
+
+    // Боб №2 ушёл — аккаунт ещё в сети (Боб №1 на связи); ушёл и №1 — «не в сети».
+    drop(b2);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(contact(&a, conv_a.id).online, "Боб №1 ещё в сети");
+    drop(b);
+    wait_until(&mut ea2, |d| {
+        matches!(d, EventData::Presence { online: false, .. })
+    });
 }

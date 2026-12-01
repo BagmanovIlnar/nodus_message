@@ -341,15 +341,17 @@ impl Mls {
     }
 
     /// AID второго участника парной группы.
+    /// AID собеседника диалога: первый участник **другого** аккаунта (свои
+    /// устройства тоже бывают листьями группы).
     pub(crate) fn peer_of(&mut self, id: &GroupId) -> Result<Vec<u8>, Error> {
-        let own = self.credential.credential.clone();
+        let me = self.aid.clone();
         let Self {
             groups, provider, ..
         } = self;
         let group = group_mut(groups, provider, id)?;
         group
             .members()
-            .find(|m| m.credential != own)
+            .find(|m| aid_of(&m.credential).is_ok_and(|a| a != me))
             .map(|m| aid_of(&m.credential))
             .ok_or_else(|| Error::Mls("в группе нет собеседника".into()))?
     }

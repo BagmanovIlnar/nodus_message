@@ -1574,6 +1574,57 @@ fn fts_query(query: &str) -> Option<String> {
     (!terms.is_empty()).then(|| terms.join(" "))
 }
 
+/// Видели ли мы уже это устройство собеседника.
+pub fn device_known(
+    conn: &rusqlite::Connection,
+    conversation_id: i64,
+    device_id: &[u8],
+) -> rusqlite::Result<bool> {
+    let n: usize = conn.query_row(
+        "SELECT count(*) FROM peer_devices WHERE conversation_id = ?1 AND device_id = ?2",
+        rusqlite::params![conversation_id, device_id],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+/// Устройство собеседника увидено: запомнить или обновить «видели».
+/// `Some(всего устройств)` — если устройство видимо впервые, `None` — известное.
+pub fn note_device(
+    conn: &rusqlite::Connection,
+    conversation_id: i64,
+    credential: &nodus_protocol::nodus::protocol::v1::DeviceCredential,
+    now: i64,
+) -> rusqlite::Result<Option<usize>> {
+    let known: usize = conn.query_row(
+        "SELECT count(*) FROM peer_devices WHERE conversation_id = ?1 AND device_id = ?2",
+        rusqlite::params![conversation_id, credential.device_id],
+        |r| r.get(0),
+    )?;
+    conn.execute(
+        "INSERT INTO peer_devices (conversation_id, aid, device_id, device_pk, first_seen, last_seen)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+         ON CONFLICT (conversation_id, device_id)
+         DO UPDATE SET last_seen = excluded.last_seen, device_pk = excluded.device_pk",
+        rusqlite::params![
+            conversation_id,
+            credential.aid,
+            credential.device_id,
+            credential.device_pk,
+            now
+        ],
+    )?;
+    if known > 0 {
+        return Ok(None);
+    }
+    let total: usize = conn.query_row(
+        "SELECT count(*) FROM peer_devices WHERE conversation_id = ?1",
+        [conversation_id],
+        |r| r.get(0),
+    )?;
+    Ok(Some(total))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

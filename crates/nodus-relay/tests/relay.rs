@@ -13,6 +13,7 @@ struct Client {
     stream: TcpStream,
     dec: nodus_protocol::framing::Decoder,
     aid: Vec<u8>,
+    device: [u8; 32],
 }
 
 fn identity(root: u8, device: u8) -> (Hello, SigningKey, Vec<u8>) {
@@ -75,6 +76,14 @@ fn recv(c: &mut Client) -> RelayFrame {
     }
 }
 
+/// Что релей рассылает остальным о подключившемся клиенте.
+fn joined(c: &Client) -> RelayFrame {
+    RelayFrame::Joined {
+        aid: c.aid.clone(),
+        device: c.device.to_vec(),
+    }
+}
+
 fn register(addr: std::net::SocketAddr, root: u8, device: u8) -> Client {
     let mut stream = TcpStream::connect(addr).unwrap();
     let (hello, device, root_pk) = identity(root, device);
@@ -92,6 +101,7 @@ fn register(addr: std::net::SocketAddr, root: u8, device: u8) -> Client {
         stream,
         dec: nodus_protocol::framing::Decoder::new(),
         aid: hello.aid.clone(),
+        device: device.verifying_key().to_bytes(),
     };
     let RelayFrame::Challenge { nonce } = recv(&mut c) else {
         panic!("ждали Challenge")
@@ -122,7 +132,7 @@ fn clients_meet_through_pipes() {
             online: vec![a.aid.clone()]
         }
     );
-    assert_eq!(recv(&mut a), RelayFrame::Joined(b.aid.clone()));
+    assert_eq!(recv(&mut a), joined(&b));
 
     // А → Б: обе стороны получают номер канала, байты ходят туда и обратно.
     send(
@@ -130,6 +140,7 @@ fn clients_meet_through_pipes() {
         &RelayFrame::Open {
             tag: 7,
             to: b.aid.clone(),
+            device: None,
         },
     );
     assert_eq!(recv(&mut a), RelayFrame::Opened { tag: 7, pipe: 1 });
@@ -177,11 +188,19 @@ fn clients_meet_through_pipes() {
         &RelayFrame::Open {
             tag: 8,
             to: vec![5; 32],
+            device: None,
         },
     );
     assert_eq!(recv(&mut a), RelayFrame::Offline { tag: 8 });
     let me = a.aid.clone();
-    send(&mut a, &RelayFrame::Open { tag: 9, to: me });
+    send(
+        &mut a,
+        &RelayFrame::Open {
+            tag: 9,
+            to: me,
+            device: None,
+        },
+    );
     assert_eq!(recv(&mut a), RelayFrame::Offline { tag: 9 });
 
     // Б закрыл канал — А получает Close; данные в закрытый канал — Close в ответ.
@@ -202,6 +221,7 @@ fn clients_meet_through_pipes() {
         &RelayFrame::Open {
             tag: 10,
             to: b.aid.clone(),
+            device: None,
         },
     );
     assert_eq!(recv(&mut a), RelayFrame::Opened { tag: 10, pipe: 2 });
@@ -219,7 +239,7 @@ fn clients_meet_through_pipes() {
             online: vec![a.aid.clone()]
         }
     );
-    assert_eq!(recv(&mut a), RelayFrame::Joined(b2.aid.clone()));
+    assert_eq!(recv(&mut a), joined(&b2));
 }
 
 fn b_aid(_addr: std::net::SocketAddr, root: u8) -> Vec<u8> {
@@ -250,7 +270,7 @@ fn registration_requires_fresh_valid_proof() {
 
     // Повтор чужого Proof с другим nonce не проходит: подпись не сходится.
     let mut stream = TcpStream::connect(addr).unwrap();
-    let (hello, _, root_pk) = identity(1, 2);
+    let (hello, device, root_pk) = identity(1, 2);
     let mut wire = Vec::new();
     nodus_protocol::relay::encode(
         &RelayFrame::Hello {
@@ -266,6 +286,7 @@ fn registration_requires_fresh_valid_proof() {
         stream,
         dec,
         aid: hello.aid.clone(),
+        device: device.verifying_key().to_bytes(),
     };
     let RelayFrame::Challenge { nonce } = recv(&mut c) else {
         panic!("ждали Challenge")
@@ -358,7 +379,7 @@ fn spool_keeps_items_until_recipient_takes_them() {
             ids: vec![items[0].id],
         },
     );
-    assert_eq!(recv(&mut a), RelayFrame::Joined(b.aid.clone()));
+    assert_eq!(recv(&mut a), joined(&b));
     assert_eq!(
         recv(&mut a),
         RelayFrame::Delivered {
@@ -477,4 +498,75 @@ fn spool_survives_relay_restart() {
     );
     relay.stop();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Два устройства одного аккаунта — две сессии: канал открывается к конкретному
+/// устройству, «без устройства» — к первому; AID «ушёл», только когда ушли все.
+#[test]
+fn two_devices_of_one_account_are_two_sessions() {
+    let (_relay, addr) = spool();
+    let mut a = register(addr, 1, 2);
+    assert_eq!(recv(&mut a), RelayFrame::Welcome { online: vec![] });
+    let mut b1 = register(addr, 3, 4);
+    assert_eq!(
+        recv(&mut b1),
+        RelayFrame::Welcome {
+            online: vec![a.aid.clone()]
+        }
+    );
+    let mut b2 = register(addr, 3, 5);
+    assert_eq!(recv(&mut b1), joined(&b2));
+    let RelayFrame::Welcome { online } = recv(&mut b2) else {
+        panic!("ждали Welcome")
+    };
+    assert_eq!(online.len(), 2, "a и b1 в сети");
+    assert_eq!(recv(&mut a), joined(&b1));
+    assert_eq!(recv(&mut a), joined(&b2));
+
+    // Без устройства — первое устройство аккаунта (b1).
+    send(
+        &mut a,
+        &RelayFrame::Open {
+            tag: 1,
+            to: b1.aid.clone(),
+            device: None,
+        },
+    );
+    assert_eq!(recv(&mut a), RelayFrame::Opened { tag: 1, pipe: 1 });
+    assert!(matches!(
+        recv(&mut b1),
+        RelayFrame::Incoming { pipe: 1, .. }
+    ));
+    // Конкретное устройство (b2); b1 об этом не слышит.
+    send(
+        &mut a,
+        &RelayFrame::Open {
+            tag: 2,
+            to: b1.aid.clone(),
+            device: Some(b2.device.to_vec()),
+        },
+    );
+    assert_eq!(recv(&mut a), RelayFrame::Opened { tag: 2, pipe: 2 });
+    assert!(matches!(
+        recv(&mut b2),
+        RelayFrame::Incoming { pipe: 2, .. }
+    ));
+    // Неизвестное устройство аккаунта — «не в сети».
+    send(
+        &mut a,
+        &RelayFrame::Open {
+            tag: 3,
+            to: b1.aid.clone(),
+            device: Some(vec![0; 32]),
+        },
+    );
+    assert_eq!(recv(&mut a), RelayFrame::Offline { tag: 3 });
+
+    // b1 ушёл: канал с ним закрыт, но аккаунт ещё в сети (b2) — Left нет.
+    let aid = b1.aid.clone();
+    drop(b1);
+    assert_eq!(recv(&mut a), RelayFrame::Close { pipe: 1 });
+    drop(b2);
+    assert_eq!(recv(&mut a), RelayFrame::Close { pipe: 2 });
+    assert_eq!(recv(&mut a), RelayFrame::Left(aid));
 }

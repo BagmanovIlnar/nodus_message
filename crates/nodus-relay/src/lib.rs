@@ -60,11 +60,14 @@ struct Spooled {
     at: std::time::Instant,
 }
 
+/// Сессия у релея — одно устройство аккаунта: AID + ключ устройства.
+type Sess = (Aid, [u8; 32]);
+
 #[derive(Default)]
 struct Registry {
-    peers: HashMap<Aid, Peer>,
-    /// Канал → его стороны.
-    pipes: HashMap<u64, (Aid, Aid)>,
+    peers: HashMap<Sess, Peer>,
+    /// Канал → его стороны (сессии).
+    pipes: HashMap<u64, (Sess, Sess)>,
     /// Спул: адресат → накопленное.
     spool: HashMap<Aid, Vec<Spooled>>,
     next_item: u64,
@@ -217,11 +220,24 @@ impl Registry {
     }
 }
 
+/// Устройства аккаунта в сети (в порядке подключения).
+fn sessions(r: &Registry, aid: &Aid) -> Vec<Sess> {
+    r.peers.keys().filter(|(a, _)| a == aid).copied().collect()
+}
+
+/// Самое ранее подключенное устройство аккаунта — спул и «любое устройство» идут ему.
+fn first(r: &Registry, aid: &Aid) -> Option<Sess> {
+    sessions(r, aid)
+        .into_iter()
+        .min_by_key(|s| r.peers.get(s).map_or(u64::MAX, |p| p.generation))
+}
+
 /// Отдать адресату его спул, если он в сети и спул не пуст.
 fn push_spool(reg: &Mutex<Registry>, aid: &Aid) {
     let (writer, items) = {
         let mut r = reg.lock().unwrap();
-        let Some(writer) = r.peers.get(aid).map(|p| p.out.clone()) else {
+        let Some(writer) = first(&r, aid).and_then(|s| r.peers.get(&s).map(|p| p.out.clone()))
+        else {
             return;
         };
         (writer, r.spool_items(aid))
@@ -459,13 +475,14 @@ fn session(
     let _ = control.set_read_timeout(Some(REGISTER_TIMEOUT));
     let wake = tls::Wake::pair().expect("труба‑будильник релея");
     let mut dec = framing::Decoder::new();
-    let aid = match register(&mut stream, &mut dec, (&control, &wake)) {
-        Ok(aid) => aid,
+    let (aid, device) = match register(&mut stream, &mut dec, (&control, &wake)) {
+        Ok(sess) => sess,
         Err(e) => {
             eprintln!("nodus-relay: регистрация не принята: {e}");
             return;
         }
     };
+    let sess: Sess = (aid, device);
     let _ = control.set_read_timeout(Some(tls::POLL));
     let (tx, queue) = std::sync::mpsc::channel::<RelayFrame>();
     let out = Out { tx, wake };
@@ -473,14 +490,22 @@ fn session(
     let online;
     {
         let mut r = reg.lock().unwrap();
-        // Повторное подключение того же AID: старое заменяем, его каналы закрываем.
-        if let Some(old) = r.peers.remove(&aid) {
+        // Повторное подключение того же устройства: старое заменяем, его каналы закрываем.
+        // Другое устройство того же AID живёт рядом.
+        if let Some(old) = r.peers.remove(&sess) {
             let _ = old.control.shutdown(std::net::Shutdown::Both);
-            close_pipes(&mut r, &aid, &old.pipes);
+            close_pipes(&mut r, &sess, &old.pipes);
         }
-        online = r.peers.keys().map(|a| a.to_vec()).collect();
+        online = r
+            .peers
+            .keys()
+            .map(|(a, _)| *a)
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .map(|a| a.to_vec())
+            .collect();
         r.peers.insert(
-            aid,
+            sess,
             Peer {
                 out: out.clone(),
                 control: control.try_clone().expect("клон сокета сессии"),
@@ -490,7 +515,14 @@ fn session(
         );
     }
     send(&out, &RelayFrame::Welcome { online });
-    broadcast(&reg, &aid, &RelayFrame::Joined(aid.to_vec()));
+    broadcast(
+        &reg,
+        &sess,
+        &RelayFrame::Joined {
+            aid: aid.to_vec(),
+            device: device.to_vec(),
+        },
+    );
     push_spool(&reg, &aid);
     let mut last = std::time::Instant::now();
     loop {
@@ -524,18 +556,28 @@ fn session(
             RelayFrame::Ping => {
                 send(&out, &RelayFrame::Pong);
             }
-            RelayFrame::Open { tag, to } => {
-                let target: Option<Aid> = to.as_slice().try_into().ok().filter(|t| *t != aid);
-                let opened = target.and_then(|t| {
+            RelayFrame::Open { tag, to, device } => {
+                let target: Option<Sess> = to
+                    .as_slice()
+                    .try_into()
+                    .ok()
+                    .filter(|t: &Aid| *t != aid)
+                    .and_then(|t| {
+                        let r = reg.lock().unwrap();
+                        match device.as_deref().map(|d| d.try_into()) {
+                            // Конкретное устройство: должно быть в сети.
+                            Some(Ok(d)) => r.peers.contains_key(&(t, d)).then_some((t, d)),
+                            // Любое устройство аккаунта.
+                            _ => first(&r, &t),
+                        }
+                    });
+                let opened = target.map(|t| {
                     let mut r = reg.lock().unwrap();
-                    if !r.peers.contains_key(&t) {
-                        return None;
-                    }
                     let pipe = next_pipe.fetch_add(1, Ordering::Relaxed);
-                    r.pipes.insert(pipe, (aid, t));
+                    r.pipes.insert(pipe, (sess, t));
                     r.peers.get_mut(&t).unwrap().pipes.push(pipe);
-                    r.peers.get_mut(&aid).unwrap().pipes.push(pipe);
-                    Some((pipe, r.peers[&t].out.clone()))
+                    r.peers.get_mut(&sess).unwrap().pipes.push(pipe);
+                    (pipe, r.peers[&t].out.clone())
                 });
                 match opened {
                     Some((pipe, other)) => {
@@ -561,7 +603,7 @@ fn session(
                     .pipes
                     .get(&pipe)
                     .copied()
-                    .map(|(a, b)| if a == aid { b } else { a });
+                    .map(|(a, b)| if a == sess { b } else { a });
                 match other {
                     Some(to) => {
                         let w = reg.lock().unwrap().peers.get(&to).map(|p| p.out.clone());
@@ -583,7 +625,7 @@ fn session(
                     .pipes
                     .get(&pipe)
                     .copied()
-                    .map(|(a, b)| if a == aid { b } else { a });
+                    .map(|(a, b)| if a == sess { b } else { a });
                 if let Some(to) = other
                     && let Some(w) = reg.lock().unwrap().peers.get(&to).map(|p| p.out.clone())
                 {
@@ -655,7 +697,9 @@ fn session(
                     delivered
                         .into_iter()
                         .filter_map(|(from, messages)| {
-                            r.peers.get(&from).map(|p| (p.out.clone(), messages))
+                            first(&r, &from)
+                                .and_then(|s| r.peers.get(&s))
+                                .map(|p| (p.out.clone(), messages))
                         })
                         .collect()
                 };
@@ -683,21 +727,22 @@ fn session(
         let mut r = reg.lock().unwrap();
         let mine = r
             .peers
-            .get(&aid)
+            .get(&sess)
             .filter(|p| p.generation == generation)
             .map(|p| p.pipes.clone());
         match mine {
             Some(pipes) => {
-                r.peers.remove(&aid);
-                close_pipes(&mut r, &aid, &pipes);
+                r.peers.remove(&sess);
+                close_pipes(&mut r, &sess, &pipes);
                 false
             }
             None => true,
         }
     };
     let _ = control.shutdown(std::net::Shutdown::Both);
-    if !replaced {
-        broadcast(&reg, &aid, &RelayFrame::Left(aid.to_vec()));
+    // «Ушёл» — только когда у аккаунта не осталось устройств.
+    if !replaced && sessions(&reg.lock().unwrap(), &aid).is_empty() {
+        broadcast(&reg, &sess, &RelayFrame::Left(aid.to_vec()));
     }
 }
 
@@ -706,7 +751,7 @@ fn register(
     stream: &mut dyn nodus_protocol::tls::Wire,
     dec: &mut framing::Decoder,
     wake: (&TcpStream, &tls::Wake),
-) -> Result<Aid, String> {
+) -> Result<Sess, String> {
     let (signed, root) = match read(stream, dec, wake).map_err(|e| e.to_string())? {
         RelayFrame::Hello { signed, root } => (signed, root),
         f => return Err(format!("ждал Hello, получил {f:?}")),
@@ -719,6 +764,10 @@ fn register(
         Hello::decode(signed.as_slice()).map_err(|e| format!("Hello не разбирается: {e}"))?;
     let (aid, device_pk) =
         nodus_protocol::verify_relay_hello(&hello, &root).map_err(|e| format!("{e}"))?;
+    let device_pk: [u8; 32] = device_pk
+        .as_slice()
+        .try_into()
+        .map_err(|_| "ключ устройства не 32 байта".to_string())?;
     let mut nonce = [0u8; 32];
     getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
     let mut wire = Vec::new();
@@ -731,15 +780,17 @@ fn register(
         }
         f => return Err(format!("ждал Proof, получил {f:?}")),
     }
-    Ok(aid)
+    Ok((aid, device_pk))
 }
 
-fn broadcast(reg: &Mutex<Registry>, except: &Aid, frame: &RelayFrame) {
+/// Кадр всем сессиям, кроме `except` (другие устройства того же аккаунта — тоже:
+/// они должны знать о своих).
+fn broadcast(reg: &Mutex<Registry>, except: &Sess, frame: &RelayFrame) {
     let writers: Vec<Out> = {
         let r = reg.lock().unwrap();
         r.peers
             .iter()
-            .filter(|(a, _)| *a != except)
+            .filter(|(s, _)| *s != except)
             .map(|(_, p)| p.out.clone())
             .collect()
     };
@@ -748,13 +799,13 @@ fn broadcast(reg: &Mutex<Registry>, except: &Aid, frame: &RelayFrame) {
     }
 }
 
-/// Каналы `pipes` стороны `aid` закрыть: другой стороне — `Close`.
-fn close_pipes(r: &mut Registry, aid: &Aid, pipes: &[u64]) {
+/// Каналы `pipes` стороны `me` закрыть: другой стороне — `Close`.
+fn close_pipes(r: &mut Registry, me: &Sess, pipes: &[u64]) {
     for pipe in pipes {
         let other = r
             .pipes
             .remove(pipe)
-            .map(|(a, b)| if a == *aid { b } else { a });
+            .map(|(a, b)| if a == *me { b } else { a });
         if let Some(to) = other
             && let Some(p) = r.peers.get_mut(&to)
         {
@@ -767,8 +818,8 @@ fn close_pipes(r: &mut Registry, aid: &Aid, pipes: &[u64]) {
 fn drop_pipe(reg: &Mutex<Registry>, pipe: u64) {
     let mut r = reg.lock().unwrap();
     if let Some((a, b)) = r.pipes.remove(&pipe) {
-        for aid in [a, b] {
-            if let Some(p) = r.peers.get_mut(&aid) {
+        for s in [a, b] {
+            if let Some(p) = r.peers.get_mut(&s) {
                 p.pipes.retain(|x| *x != pipe);
             }
         }

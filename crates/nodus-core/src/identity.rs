@@ -91,9 +91,26 @@ impl Identity {
         Ok((identity, device))
     }
 
+    /// Новое устройство аккаунта с корнем `root_sk`: корневой ключ — заданный,
+    /// ключ устройства — свежий, креденшел подписан корнем. Так появляется
+    /// второе устройство (привязка, `--restore --new-device`) и так поднимается
+    /// аккаунт после потери всех устройств по recovery key.
+    pub fn adopt_root(conn: &Connection, root_sk: &[u8; 32]) -> Result<(), Error> {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM devices", [])?;
+        tx.execute("DELETE FROM identity", [])?;
+        tx.commit()?;
+        Self::create_with_root(conn, SigningKey::from_bytes(root_sk))?;
+        Ok(())
+    }
+
     /// Корневой ключ, ключ устройства и креденшел, подписанный корневым.
     fn create(conn: &Connection) -> Result<(Self, Device), Error> {
         let root = SigningKey::from_bytes(&random::<32>()?);
+        Self::create_with_root(conn, root)
+    }
+
+    fn create_with_root(conn: &Connection, root: SigningKey) -> Result<(Self, Device), Error> {
         let key = SigningKey::from_bytes(&random::<32>()?);
         let mut credential = DeviceCredential {
             protocol_version: nodus_protocol::PROTOCOL_VERSION,

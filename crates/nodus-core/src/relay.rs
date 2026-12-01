@@ -219,8 +219,12 @@ fn reader(
                     return;
                 }
             }
-            RelayFrame::Joined(aid) => {
-                if send(Input::RelayJoined { generation, aid }) {
+            RelayFrame::Joined { aid, device } => {
+                if send(Input::RelayJoined {
+                    generation,
+                    aid,
+                    device,
+                }) {
                     return;
                 }
             }

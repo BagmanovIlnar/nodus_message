@@ -396,6 +396,8 @@ pub(crate) enum Input {
     RelayJoined {
         generation: u64,
         aid: Vec<u8>,
+        /// Ключ устройства аккаунта, которое подключилось.
+        device: Vec<u8>,
     },
     RelayLeft {
         generation: u64,
@@ -682,8 +684,12 @@ fn run(
                 core.relay_ready(generation, online, &mut emit);
                 None
             }
-            Input::RelayJoined { generation, aid } => {
-                core.relay_joined(generation, aid, &mut emit);
+            Input::RelayJoined {
+                generation,
+                aid,
+                device,
+            } => {
+                core.relay_joined(generation, aid, device, &mut emit);
                 None
             }
             Input::RelayLeft { generation, aid } => {
@@ -691,6 +697,7 @@ fn run(
                     && let Some(r) = core.relay.as_mut()
                 {
                     r.online.remove(&aid);
+                    r.online_devices.remove(&aid);
                 }
                 None
             }
@@ -1181,6 +1188,9 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
 }
 
 /// Одно соединение с собеседником. Пишет только поток движка, читает свой поток.
+/// Ждём от релея `Opened` по `tag`: аккаунт, устройство (None — любое) и его поток.
+type PendingOpen = (Vec<u8>, Option<Vec<u8>>, mpsc::Receiver<Vec<u8>>);
+
 struct Conn {
     writer: Box<dyn Stream>,
     /// Рукопожатие baseline §6 в разгаре: наше и чужое приветствия.
@@ -1196,6 +1206,9 @@ struct Conn {
     /// Куда звонить в ответ: хост сокета + порт слушателя из приветствия.
     call_back: Option<String>,
     peer: Option<Vec<u8>>,
+    /// Ключ устройства собеседника, доказанный в рукопожатии: «тот же собеседник»
+    /// для дубля соединения — тот же аккаунт и то же устройство.
+    device: Option<Vec<u8>>,
     /// Приветствие от того, кому мы выдали KeyPackage и ждём Welcome.
     hello: Option<HelloPeer>,
     fresh_asked: bool,
@@ -1223,6 +1236,15 @@ impl Conn {
 
     fn owns(&self, aid: &[u8]) -> bool {
         self.aid() == Some(aid)
+    }
+
+    /// То же устройство (неизвестное на любой стороне считаем тем же —
+    /// перестраховка: лучше закрыть лишнее соединение, чем держать два).
+    fn same_device(&self, device: Option<&[u8]>) -> bool {
+        match (self.device.as_deref(), device) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
     }
 }
 
@@ -1306,8 +1328,11 @@ struct RelayState {
     ready: bool,
     /// AID у релея в сети.
     online: HashSet<Vec<u8>>,
+    /// Устройства (ключи) аккаунтов, которые сейчас у релея в сети.
+    online_devices: HashMap<Vec<u8>, Vec<Vec<u8>>>,
     /// Наши `Open` без ответа: `tag → (кому, приёмник байтов)`.
-    pending: HashMap<u64, (Vec<u8>, mpsc::Receiver<Vec<u8>>)>,
+    /// Ждём `Opened` по `tag`: к какому аккаунту и устройству.
+    pending: HashMap<u64, PendingOpen>,
     next_tag: u64,
     /// Сообщения, которые этот релей в спул не взял.
     rejected: HashSet<i64>,
@@ -2171,6 +2196,7 @@ impl Core {
                 hello: None,
                 fresh_asked: false,
                 verified: false,
+                device: None,
                 ping: None,
                 last: Instant::now(),
                 ping_at: None,
@@ -2182,16 +2208,17 @@ impl Core {
     }
 
     /// Другое живое соединение с этим собеседником.
-    fn rival(&self, conn_id: u64, aid: &[u8]) -> bool {
+    fn rival(&self, conn_id: u64, aid: &[u8], device: Option<&[u8]>) -> bool {
         self.conns
             .iter()
-            .any(|(&id, c)| id != conn_id && !c.superseded && c.owns(aid))
+            .any(|(&id, c)| id != conn_id && !c.superseded && c.owns(aid) && c.same_device(device))
     }
 
-    /// Рукопожатие на `conn_id` завершено: остальные соединения с ним не нужны.
-    fn keep_one(&mut self, conn_id: u64, aid: &[u8]) {
+    /// Рукопожатие на `conn_id` завершено: остальные соединения с тем же
+    /// устройством не нужны (другие устройства аккаунта живут рядом).
+    fn keep_one(&mut self, conn_id: u64, aid: &[u8], device: Option<&[u8]>) {
         for (id, c) in self.conns.iter_mut() {
-            if *id != conn_id && !c.superseded && c.owns(aid) {
+            if *id != conn_id && !c.superseded && c.owns(aid) && c.same_device(device) {
                 c.superseded = true;
                 let _ = c.writer.shutdown();
             }
@@ -2440,6 +2467,7 @@ impl Core {
             ready: false,
             online: HashSet::new(),
             pending: HashMap::new(),
+            online_devices: HashMap::new(),
             next_tag: 1,
             rejected: HashSet::new(),
         });
@@ -2483,12 +2511,22 @@ impl Core {
         self.relay_due(emit);
     }
 
-    fn relay_joined(&mut self, generation: u64, aid: Vec<u8>, emit: &mut impl FnMut(EventData)) {
+    fn relay_joined(
+        &mut self,
+        generation: u64,
+        aid: Vec<u8>,
+        device: Vec<u8>,
+        emit: &mut impl FnMut(EventData),
+    ) {
         if !self.relay_current(generation) || aid == self.mls.aid {
             return;
         }
         if let Some(r) = self.relay.as_mut() {
             r.online.insert(aid.clone());
+            let devices = r.online_devices.entry(aid.clone()).or_default();
+            if !devices.contains(&device) {
+                devices.push(device);
+            }
         }
         self.relay_due_for(&aid, emit);
     }
@@ -2520,12 +2558,13 @@ impl Core {
             .map(|rows| !rows.is_empty())
             .unwrap_or(false);
         if pending {
-            let _ = self.relay_open(aid);
+            let _ = self.relay_open_all(aid);
         }
     }
 
     /// Открыть канал к `aid`: рукопожатие пойдёт по нему, как по сокету.
-    fn relay_open(&mut self, aid: &[u8]) -> Result<()> {
+    /// Канал к аккаунту `aid` — к устройству `device` (None — любое в сети).
+    fn relay_open(&mut self, aid: &[u8], device: Option<&[u8]>) -> Result<()> {
         let r = self
             .relay
             .as_mut()
@@ -2539,10 +2578,29 @@ impl Core {
             .send(&RelayFrame::Open {
                 tag,
                 to: aid.to_vec(),
+                device: device.map(|d| d.to_vec()),
             })
             .then_some(())
             .ok_or_else(|| Error::Net("релей недоступен".into()))?;
-        r.pending.insert(tag, (aid.to_vec(), rx));
+        r.pending
+            .insert(tag, (aid.to_vec(), device.map(|d| d.to_vec()), rx));
+        Ok(())
+    }
+
+    /// Достучаться до аккаунта: канал к каждому устройству, что у релея в сети
+    /// (неизвестны — к любому).
+    fn relay_open_all(&mut self, aid: &[u8]) -> Result<()> {
+        let devices: Vec<Vec<u8>> = self
+            .relay
+            .as_ref()
+            .and_then(|r| r.online_devices.get(aid).cloned())
+            .unwrap_or_default();
+        if devices.is_empty() {
+            return self.relay_open(aid, None);
+        }
+        for d in &devices {
+            self.relay_open(aid, Some(d))?;
+        }
         Ok(())
     }
 
@@ -2556,7 +2614,7 @@ impl Core {
         let Some(r) = self.relay.as_mut().filter(|r| r.generation == generation) else {
             return Ok(());
         };
-        let Some((aid, rx)) = r.pending.remove(&tag) else {
+        let Some((aid, _device, rx)) = r.pending.remove(&tag) else {
             return Ok(());
         };
         let out = r.link.out.clone();
@@ -2585,9 +2643,18 @@ impl Core {
             .as_mut()
             .filter(|r| r.generation == generation)
             .and_then(|r| r.pending.remove(&tag));
-        let Some((aid, _)) = pending else {
+        let Some((aid, _, _)) = pending else {
             return;
         };
+        // У аккаунта есть другие устройства, к которым каналы ещё открываются, —
+        // «не в сети» дождётся их ответа.
+        if self
+            .relay
+            .as_ref()
+            .is_some_and(|r| r.pending.values().any(|(a, _, _)| a == &aid))
+        {
+            return;
+        }
         if let Ok(Some(conv)) = storage::conversation_by_aid(&self.conn, &aid) {
             let _ = self.spool_pending(&conv, emit);
             match conv.address.as_deref() {
@@ -2652,7 +2719,7 @@ impl Core {
     /// Достучаться до `aid`: через релей, если он есть (нет у релея — напрямую),
     /// иначе по `address`.
     fn reach(&mut self, aid: &[u8], address: Option<&str>, emit: &mut impl FnMut(EventData)) {
-        if self.relay.is_some() && self.relay_open(aid).is_ok() {
+        if self.relay.is_some() && self.relay_open_all(aid).is_ok() {
             return;
         }
         match address {
@@ -2984,7 +3051,8 @@ impl Core {
             conn.last = Instant::now();
         }
         let result = self.frame_inner(conn_id, frame, emit);
-        if result.is_err() {
+        if let Err(e) = &result {
+            trace(format!("соединение {conn_id}: кадр не обработан: {e}"));
             self.closed(conn_id, emit);
         }
         result
@@ -3109,7 +3177,7 @@ impl Core {
             Frame::HelloAck {
                 signed,
                 root,
-                name: _,
+                name,
                 port,
                 challenge,
             } => {
@@ -3133,7 +3201,16 @@ impl Core {
                 let conn = self.conns.get_mut(&conn_id).expect("проверили выше");
                 conn.ready = true;
                 conn.pending = None;
+                conn.device = Some(credential.device_pk.clone());
                 conn.call_back = (port > 0).then(|| format!("{remote}:{port}"));
+                // Как у ответчика: кто нам ответил — пригодится для Welcome и
+                // «добавьте меня» (новое устройство знакомого).
+                conn.hello = Some(HelloPeer {
+                    aid: theirs.aid.clone(),
+                    name,
+                    root,
+                    credential,
+                });
                 trace(format!("соединение {conn_id}: рукопожатие завершено"));
             }
             Frame::KeyPackage {
@@ -3147,6 +3224,16 @@ impl Core {
                 let address = self.conns[&conn_id].dialed.clone();
                 // Звонившему AID и ключи собеседника говорит сам этот кадр.
                 let credential = self.check_peer(&aid, &root, &credential)?;
+                self.set_device(conn_id, &credential.device_pk);
+                // Новое устройство знакомого (другой device_id, тот же корень):
+                // лист — в существующую группу диалога, а не новый диалог.
+                if let Some(old) = storage::conversation_by_aid(&self.conn, &aid)?
+                    && old.is_secured()
+                    && old.peer_device.as_deref() != Some(credential.device_id.as_slice())
+                    && !storage::device_known(&self.conn, old.id, &credential.device_id)?
+                {
+                    return self.add_device(conn_id, old, kp, credential, address, emit);
+                }
                 let (group, peer, welcome) = self.mls.create_group(&kp, &credential)?;
                 // Одновременный звонок обоих: у каждой стороны своя группа, а Welcome
                 // собеседника мы, возможно, уже приняли по другому соединению. Побеждает
@@ -3154,13 +3241,13 @@ impl Core {
                 if let Some(old) = storage::conversation_by_aid(&self.conn, &peer)?
                     && old.is_secured()
                     && old.group_id.as_deref() != Some(group.as_slice())
-                    && self.rival(conn_id, &peer)
+                    && self.rival(conn_id, &peer, Some(&credential.device_pk))
                     && group.as_slice() >= old.group_id.as_deref().unwrap_or_default()
                 {
                     trace("двое позвонили друг другу: их группа меньше — работаем по ней");
                     self.mls.forget(&group)?;
                     self.bind(conn_id, &old);
-                    self.keep_one(conn_id, &peer);
+                    self.keep_one(conn_id, &peer, Some(&credential.device_pk));
                     return self.challenge(conn_id, &old);
                 }
                 let tx = self.conn.unchecked_transaction()?;
@@ -3179,7 +3266,7 @@ impl Core {
                 self.send(conn_id, Frame::Welcome(welcome))?;
                 self.own_group(&group, &conv);
                 self.bind(conn_id, &conv);
-                self.note_device(&conv, &credential.device_id, emit);
+                self.note_device(&conv, &credential, emit);
                 emit(EventData::ConversationUpdated(conv.clone()));
                 self.challenge(conn_id, &conv)?;
                 // Другое соединение с ним не трогаем: по нему может идти Welcome
@@ -3211,7 +3298,7 @@ impl Core {
                     && let Some(old) = storage::conversation_by_aid(&self.conn, &peer)?
                     && old.is_secured()
                     && old.group_id.as_deref() != Some(group.as_slice())
-                    && self.rival(conn_id, &peer)
+                    && self.rival(conn_id, &peer, Some(&hello.credential.device_pk))
                     && group.as_slice() >= old.group_id.as_deref().unwrap_or_default()
                 {
                     // KeyPackage израсходован, повтор этого Welcome ничего не даст.
@@ -3234,7 +3321,7 @@ impl Core {
                 )?;
                 tx.commit()?;
                 self.hit("handshake:joined");
-                self.note_device(&conv, &hello.credential.device_id, emit);
+                self.note_device(&conv, &hello.credential, emit);
                 self.own_group(&group, &conv);
                 self.bind(conn_id, &conv);
                 emit(EventData::ConversationUpdated(conv.clone()));
@@ -3243,8 +3330,12 @@ impl Core {
             }
             Frame::Resumed { aid } => {
                 let address = self.conns[&conn_id].dialed.clone();
+                let hello = self.conns[&conn_id].hello.clone();
                 match storage::conversation_by_aid(&self.conn, &aid)? {
                     Some(mut conv) => {
+                        if let Some(hello) = &hello {
+                            self.set_device(conn_id, &hello.credential.device_pk);
+                        }
                         if let Some(address) =
                             address.filter(|a| conv.address.as_deref() != Some(a.as_str()))
                         {
@@ -3252,8 +3343,27 @@ impl Core {
                             conv.address = Some(address);
                             emit(EventData::ConversationUpdated(conv.clone()));
                         }
-                        self.bind(conn_id, &conv);
-                        self.challenge(conn_id, &conv)?;
+                        if conv.is_secured() {
+                            self.bind(conn_id, &conv);
+                            if let Some(hello) = &hello {
+                                self.note_device(&conv, &hello.credential, emit);
+                            }
+                            self.challenge(conn_id, &conv)?;
+                        } else {
+                            // Нас помнят, а группы у нас нет: мы — новое устройство
+                            // аккаунта. Просим добавить наш лист (свежий KeyPackage).
+                            let call_back = self.conns[&conn_id].call_back.clone();
+                            let HelloPeer {
+                                aid,
+                                name,
+                                root,
+                                credential,
+                            } = hello
+                                .ok_or_else(|| Error::Net("Resumed без приветствия".into()))?;
+                            self.send_key_package(
+                                conn_id, aid, name, root, credential, call_back, true,
+                            )?;
+                        }
                     }
                     // Собеседник нас помнит, а мы его — нет (потеряли базу): просим новый KeyPackage.
                     None if !self.conns[&conn_id].fresh_asked => {
@@ -3740,6 +3850,7 @@ impl Core {
         let conn = self.conns.get_mut(&conn_id).expect("проверили выше");
         conn.ready = true;
         conn.pending = None;
+        conn.device = Some(credential.device_pk.clone());
         // Звонивший без слушателя (порт 0) не сможет принять ответный звонок.
         let call_back = (port > 0).then(|| format!("{remote}:{port}"));
         let known = storage::conversation_by_aid(&self.conn, &aid)?;
@@ -3750,6 +3861,8 @@ impl Core {
             self.closed(conn_id, emit);
             return Ok(());
         }
+        // Устройство запоминается, когда оно доказало членство (Welcome, Ping) —
+        // новое устройство знакомого сначала попросит добавить его лист.
         match known.filter(|c| !fresh && c.is_secured()) {
             Some(conv) => {
                 self.send(
@@ -3764,6 +3877,38 @@ impl Core {
                 self.send_key_package(conn_id, aid, name, root, credential, call_back, secured)?;
             }
         }
+        Ok(())
+    }
+
+    /// Новое устройство знакомого добавлено в группу диалога: ему — Welcome,
+    /// остальным его устройствам — коммит. Для собеседника это событие
+    /// безопасности — он увидит «новое устройство».
+    fn add_device(
+        &mut self,
+        conn_id: u64,
+        mut conv: Conversation,
+        kp: Vec<u8>,
+        credential: DeviceCredential,
+        address: Option<String>,
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<()> {
+        let group = GroupId::from_slice(conv.group_id.as_deref().unwrap_or_default());
+        let (commit, welcome) = self.mls.add(&group, &[(kp, credential.clone())])?;
+        self.send(conn_id, Frame::Welcome(welcome))?;
+        if let Some(address) = address.filter(|a| conv.address.as_deref() != Some(a.as_str())) {
+            storage::set_conversation_address(&self.conn, conv.id, &address)?;
+            conv.address = Some(address);
+        }
+        self.own_group(&group, &conv);
+        self.bind(conn_id, &conv);
+        self.note_device(&conv, &credential, emit);
+        let peer = conv.peer_aid.clone().unwrap_or_default();
+        for c in self.conns_of(&peer) {
+            if c != conn_id && self.send(c, Frame::Mls(commit.clone())).is_err() {
+                self.closed(c, emit);
+            }
+        }
+        self.challenge(conn_id, &conv)?;
         Ok(())
     }
 
@@ -3834,12 +3979,29 @@ impl Core {
 
     /// У контакта другое устройство, чем при знакомстве: ключи верные (креденшел
     /// подписан тем же корневым ключом), но пользователю стоит знать.
-    fn note_device(&self, conv: &Conversation, device_id: &[u8], emit: &mut impl FnMut(EventData)) {
-        if conv.peer_device.as_deref() != Some(device_id) {
-            emit(EventData::Notice(format!(
-                "У «{}» другое устройство, чем при знакомстве",
+    /// Ключ устройства собеседника, доказанный по этому соединению.
+    fn set_device(&mut self, conn_id: u64, device_pk: &[u8]) {
+        if let Some(c) = self.conns.get_mut(&conn_id) {
+            c.device = Some(device_pk.to_vec());
+        }
+    }
+
+    /// Устройство собеседника увидено: запомнить; новое — сказать пользователю
+    /// (это событие безопасности: у знакомого появился новый ключ устройства).
+    fn note_device(
+        &self,
+        conv: &Conversation,
+        credential: &DeviceCredential,
+        emit: &mut impl FnMut(EventData),
+    ) {
+        match storage::note_device(&self.conn, conv.id, credential, self.now()) {
+            // Первое устройство — знакомство, а не событие; о втором и дальше — говорим.
+            Ok(Some(n)) if n > 1 => emit(EventData::Notice(format!(
+                "У «{}» новое устройство (всего {n})",
                 conv.title
-            )));
+            ))),
+            Ok(_) => {}
+            Err(e) => trace(format!("устройство не записано: {e}")),
         }
     }
 
@@ -3885,12 +4047,26 @@ impl Core {
             .map(|(id, _)| *id)
     }
 
-    /// Служебный кадр собеседнику чата — только по проверенному соединению.
+    /// Все проверенные соединения с аккаунтом — по одному на устройство.
+    fn conns_of(&self, aid: &[u8]) -> Vec<u64> {
+        self.conns
+            .iter()
+            .filter(|(_, c)| c.verified && !c.superseded && c.peer.as_deref() == Some(aid))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Служебный кадр собеседнику чата — по проверенным соединениям, каждому
+    /// устройству аккаунта (прочитано и «печатает» — общие для аккаунта).
     fn send_to(&mut self, conv: &Conversation, frame: Frame) -> Result<()> {
-        match conv.peer_aid.as_deref().and_then(|aid| self.conn_for(aid)) {
-            Some(conn_id) => self.send(conn_id, frame),
-            None => Ok(()),
+        let Some(aid) = conv.peer_aid.as_deref() else {
+            return Ok(());
+        };
+        let mut last = Ok(());
+        for conn_id in self.conns_of(aid) {
+            last = self.send(conn_id, frame.clone());
         }
+        last
     }
 
     /// Чат проверенного соединения.
@@ -4165,30 +4341,39 @@ impl Core {
             self.hit("send:written");
             return self.sent(m.id, emit);
         }
-        match conv.peer_aid.as_ref().and_then(|aid| self.conn_for(aid)) {
-            Some(conn_id) => {
-                let wire = self.ciphertext(conv, m)?;
-                match self.send(conn_id, Frame::Mls(wire)) {
-                    Ok(()) => {
-                        self.hit("send:written");
-                        self.sent(m.id, emit)?;
-                    }
+        // Каждому устройству собеседника — у каждого свой лист; достаточно, если
+        // ушло хотя бы по одному соединению (остальным — по их появлении).
+        let conns = conv
+            .peer_aid
+            .as_deref()
+            .map(|aid| self.conns_of(aid))
+            .unwrap_or_default();
+        if !conns.is_empty() {
+            let wire = self.ciphertext(conv, m)?;
+            let mut gone = false;
+            for conn_id in conns {
+                match self.send(conn_id, Frame::Mls(wire.clone())) {
+                    Ok(()) => gone = true,
                     Err(e) => {
                         eprintln!("nodus: сообщение не ушло: {e}");
                         self.closed(conn_id, emit);
                     }
                 }
             }
-            // Рукопожатие идёт: сообщение уйдёт, как пока собеседник проверен.
-            None if conv
-                .peer_aid
-                .as_ref()
-                .is_some_and(|aid| self.conn_pending(aid)) => {}
-            // Соединения нет: через релей (нет у релея — в спул и по адресу), иначе по адресу.
-            None => {
-                let (aid, address) = (conv.peer_aid.clone(), conv.address.clone());
-                self.reach(aid.as_deref().unwrap_or_default(), address.as_deref(), emit);
+            if gone {
+                self.hit("send:written");
+                self.sent(m.id, emit)?;
             }
+        } else if conv
+            .peer_aid
+            .as_ref()
+            .is_some_and(|aid| self.conn_pending(aid))
+        {
+            // Рукопожатие идёт: сообщение уйдёт, как только собеседник проверен.
+        } else {
+            // Соединения нет: через релей (нет у релея — в спул и по адресу), иначе по адресу.
+            let (aid, address) = (conv.peer_aid.clone(), conv.address.clone());
+            self.reach(aid.as_deref().unwrap_or_default(), address.as_deref(), emit);
         }
         Ok(())
     }
@@ -4263,9 +4448,10 @@ impl Core {
         let Some(aid) = &conv.peer_aid else {
             return Ok(());
         };
-        let Some(conn_id) = self.conn_for(aid) else {
+        let conns = self.conns_of(aid);
+        if conns.is_empty() {
             return Ok(());
-        };
+        }
         let mut ids = storage::pending_outbox(&self.conn, conv.id)?;
         // Лежащее в спуле релея — тоже: по соединению быстрее, повторы отбрасываются.
         ids.extend(storage::stored_outbox(&self.conn, conv.id)?);
@@ -4273,7 +4459,9 @@ impl Core {
             let Some(m) = storage::message(&self.conn, id)? else {
                 continue;
             };
-            self.transmit(conv, &m, conn_id)?;
+            for c in &conns {
+                self.transmit(conv, &m, *c)?;
+            }
             self.hit("send:written");
             self.sent(id, emit)?;
         }
@@ -4471,11 +4659,16 @@ impl Core {
             self.forward(&conv, &wire, None, emit);
             return Ok(());
         }
-        let Some(conn_id) = conv.peer_aid.as_ref().and_then(|aid| self.conn_for(aid)) else {
-            return Ok(());
-        };
-        if self.send(conn_id, Frame::Mls(wire)).is_err() {
-            self.closed(conn_id, emit);
+        // Каждому устройству собеседника — у каждого свой лист.
+        for conn_id in conv
+            .peer_aid
+            .as_deref()
+            .map(|aid| self.conns_of(aid))
+            .unwrap_or_default()
+        {
+            if self.send(conn_id, Frame::Mls(wire.clone())).is_err() {
+                self.closed(conn_id, emit);
+            }
         }
         Ok(())
     }
@@ -4674,17 +4867,21 @@ impl Core {
 
     /// Кадр участнику по его проверленному соединению (если оно есть).
     fn send_to_aid(&mut self, aid: &[u8], frame: Frame) -> Result<()> {
-        match self.conn_for(aid) {
-            Some(conn_id) => self.send(conn_id, frame),
-            // Квитанция офлайн‑адресату — в спул релея (только MLS).
-            None if matches!(frame, Frame::Mls(_)) => {
-                let Frame::Mls(wire) = frame else {
-                    unreachable!("только что проверили")
-                };
+        let conns = self.conns_of(aid);
+        if !conns.is_empty() {
+            let mut last = Ok(());
+            for conn_id in conns {
+                last = self.send(conn_id, frame.clone());
+            }
+            return last;
+        }
+        // Адресат офлайн: MLS‑кадр — в спул релея, остальное — некуда.
+        match frame {
+            Frame::Mls(wire) => {
                 self.spool_to(aid, 0, &wire);
                 Ok(())
             }
-            None => Ok(()),
+            _ => Ok(()),
         }
     }
 
@@ -4717,11 +4914,11 @@ impl Core {
             if aid == me {
                 continue;
             }
-            if let Some(c) = self.conn_for(&aid)
-                && Some(c) != except
-                && self.send(c, frame.clone()).is_err()
-            {
-                self.closed(c, emit);
+            // Каждому устройству участника — у каждого свой лист MLS.
+            for c in self.conns_of(&aid) {
+                if Some(c) != except && self.send(c, frame.clone()).is_err() {
+                    self.closed(c, emit);
+                }
             }
         }
     }
