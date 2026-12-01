@@ -17,7 +17,7 @@ mod storage;
 
 pub use engine::{Command, Engine, Error, Event, EventData, Reply, Result, next_event};
 pub use identity::{
-    Identity, IdentityInfo, device_link, fingerprint, parse_device_link, parse_recovery_words,
+    DeviceLink, Identity, IdentityInfo, fingerprint, parse_device_link, parse_recovery_words,
     recovery_words, short_id,
 };
 pub use model::*;
@@ -43,6 +43,8 @@ pub mod testing {
 
     pub struct Knobs {
         pub(crate) crash_at: Mutex<Option<&'static str>>,
+        /// Группа, где попросили перезаход (тест раскола).
+        rejoin: Mutex<Vec<Vec<u8>>>,
         /// Точка, в которой процесс убивают (`Knobs::kill_at`).
         kill_at: Mutex<Option<&'static str>>,
         pub(crate) skip: Mutex<Vec<&'static str>>,
@@ -55,6 +57,7 @@ pub mod testing {
         pub(crate) fn new() -> Self {
             Self {
                 crash_at: Mutex::new(None),
+                rejoin: Mutex::new(Vec::new()),
                 kill_at: Mutex::new(None),
                 skip: Mutex::new(Vec::new()),
                 held: Mutex::new(Vec::new()),
@@ -85,6 +88,15 @@ pub mod testing {
 
         /// Придержать кадр этого вида, пока его не разрешат [`Knobs::allow`]:
         /// так тест выстраивает порядок событий двух движков (`frame:Welcome`).
+        /// Перезайти в группу `group` (id MLS), как после раскола эпохи.
+        pub fn rejoin_group(&self, group: &[u8]) {
+            self.rejoin.lock().unwrap().push(group.to_vec());
+        }
+
+        pub(crate) fn take_rejoin(&self) -> Option<Vec<u8>> {
+            self.rejoin.lock().unwrap().pop()
+        }
+
         pub fn hold_at(&self, point: &'static str) {
             self.held.lock().unwrap().push(point);
         }

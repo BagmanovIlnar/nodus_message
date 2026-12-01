@@ -207,6 +207,10 @@ pub enum Message {
     DevicesClose,
     DevicesPair,
     DevicesRecovery,
+    /// Решение по запросу привязки: `true` — разрешить.
+    PairApprove(bool),
+    /// Снимок: показать окно запроса привязки с примером.
+    PairRequestShown,
     RevokeOwnDevice(Vec<u8>),
     DevicesCopied(String),
     /// Фокус в поле ввода — следующим шагом, после перерисовки (сразу после
@@ -438,6 +442,14 @@ fn command(conv: i64, core: bool, c: &Change) -> Option<Command> {
     })
 }
 
+/// Запрос привязки, пришедший по нашей ссылке (`EventData::PairRequest`).
+#[derive(Clone, Debug)]
+pub struct PairRequest {
+    pub conn_id: u64,
+    pub name: String,
+    pub device: String,
+}
+
 /// Лист «Мои устройства»: список своих устройств и QR привязки.
 #[derive(Clone, Debug, Default)]
 pub struct DevicesSheet {
@@ -501,6 +513,8 @@ pub struct App {
     pub contact: Option<nodus_core::ContactInfo>,
     /// «Мои устройства» (привязка, отзыв).
     pub devices: Option<DevicesSheet>,
+    /// Запрос нового устройства о привязке — окно «Разрешить / Отклонить».
+    pub pair_request: Option<PairRequest>,
     pub chat_menu: Option<Menu>,
     /// Наш адрес «localhost:порт».
     pub my_address: String,
@@ -608,6 +622,8 @@ struct Args {
     restore: Option<PathBuf>,
     /// Снимок «Мои устройства».
     devices: bool,
+    /// Снимок окна запроса привязки.
+    pair_request: bool,
     /// Привязка нового устройства: ссылка `nodus://device#…` с экрана старого.
     pair: Option<String>,
     /// Восстановление аккаунта ключом восстановления (24 слова).
@@ -643,6 +659,7 @@ fn parse_args() -> Args {
             "--group" => args.group = true,
             "--contact" => args.contact = true,
             "--devices" => args.devices = true,
+            "--pair-request" => args.pair_request = true,
             "--wait-chat" => args.wait_chat = true,
             "--connect" => args.connect = value(),
             "--relay" => args.relay = value(),
@@ -723,6 +740,7 @@ impl App {
             highlight: None,
             contact: None,
             devices: None,
+            pair_request: None,
             qr: None,
             forward: None,
             viewer: None,
@@ -1855,6 +1873,17 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 }
             }
             EventData::Failed(text) | EventData::Notice(text) => app.banner = Some(text),
+            EventData::PairRequest {
+                conn_id,
+                name,
+                device,
+            } => {
+                app.pair_request = Some(PairRequest {
+                    conn_id,
+                    name,
+                    device,
+                })
+            }
             EventData::Listening(address) => {
                 trace(format!("мой адрес {address}"));
                 app.my_address = address;
@@ -2217,6 +2246,25 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             return call(&app.engine, Command::OwnDevices);
         }
         Message::DevicesClose => app.devices = None,
+        Message::PairRequestShown => {
+            app.pair_request = Some(PairRequest {
+                conn_id: 0,
+                name: "Nodus — MacBook".into(),
+                device: "0410 ffa4 44c2 86d3".into(),
+            })
+        }
+        Message::PairApprove(approve) => {
+            let Some(r) = app.pair_request.take() else {
+                return Task::none();
+            };
+            return call(
+                &app.engine,
+                Command::PairApprove {
+                    conn_id: r.conn_id,
+                    approve,
+                },
+            );
+        }
         Message::DevicesPair => return call(&app.engine, Command::PairInvite),
         Message::DevicesRecovery => return call(&app.engine, Command::RecoveryKey),
         Message::RevokeOwnDevice(pk) => {
@@ -3004,25 +3052,34 @@ fn main() -> iced::Result {
         eprintln!("nodus: не удалось открыть базу: {e}");
         std::process::exit(1);
     });
-    // `--pair=<ссылка>` или `--recover=<слова>`: этот профиль — устройство
-    // аккаунта с тем же корнем; дальше движок сам дозвонится своим через релей.
+    // `--recover=<слова>`: этот профиль — устройство аккаунта с тем же корнем.
+    // `--pair=<ссылка>`: корень придёт от старого устройства после подтверждения
+    // (запрос уйдёт через релей, ссылка хранится в настройках до решения).
     let setup = if let Some(words) = &args.recover {
-        nodus_core::parse_recovery_words(words).map(|root| (root, None))
+        nodus_core::parse_recovery_words(words)
+            .and_then(|root| storage.adopt_root(&root))
+            .map_err(|e| e.to_string())
     } else if let Some(link) = &args.pair {
         nodus_core::parse_device_link(link)
+            .map_err(|e| e.to_string())
+            .and_then(|l| {
+                if !storage.is_fresh().map_err(|e| e.to_string())? {
+                    return Err("профиль уже с собеседниками: привязка — только для нового (--profile=…)".into());
+                }
+                let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+                storage
+                    .set_setting("pair.target", &hex(&l.aid))
+                    .and_then(|_| storage.set_setting("pair.epk", &hex(&l.epk)))
+                    .map_err(|e| e.to_string())?;
+                if let Some(relay) = l.relay.filter(|r| !r.is_empty()) {
+                    storage.set_setting("relay.address", &relay).map_err(|e| e.to_string())?;
+                }
+                eprintln!("nodus: ждём подтверждения привязки на старом устройстве (оно должно быть в сети)");
+                Ok(())
+            })
     } else {
-        Ok(([0u8; 32], None))
-    }
-    .and_then(|(root, relay)| {
-        if args.recover.is_none() && args.pair.is_none() {
-            return Ok(());
-        }
-        storage.adopt_root(&root)?;
-        if let Some(relay) = relay.filter(|r| !r.is_empty()) {
-            storage.set_setting("relay", &relay)?;
-        }
         Ok(())
-    });
+    };
     if let Err(e) = setup {
         eprintln!("nodus: привязка не удалась: {e}");
         std::process::exit(1);
@@ -3155,6 +3212,11 @@ fn main() -> iced::Result {
                             Task::done(Message::DevicesPair),
                             Task::done(Message::DevicesRecovery),
                         ])
+                    } else {
+                        Task::none()
+                    },
+                    if args.pair_request {
+                        Task::done(Message::PairRequestShown)
                     } else {
                         Task::none()
                     },

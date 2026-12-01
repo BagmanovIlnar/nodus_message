@@ -9,6 +9,7 @@ use nodus_protocol::{aid, device_credential, verify_credential};
 use prost::Message;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
+use x25519_dalek::{PublicKey, StaticSecret};
 
 pub struct Identity {
     root: SigningKey,
@@ -95,27 +96,55 @@ impl Identity {
     /// ключ устройства — свежий, креденшел подписан корнем. Так появляется
     /// второе устройство (привязка, `--restore --new-device`) и так поднимается
     /// аккаунт после потери всех устройств по recovery key.
+    /// Ключ устройства остаётся (его видело старое устройство при подтверждении
+    /// привязки) — новым корнем подписан тот же креденшел.
     pub fn adopt_root(conn: &Connection, root_sk: &[u8; 32]) -> Result<(), Error> {
+        let old = conn
+            .query_row(
+                "SELECT device_id, device_sk FROM devices WHERE identity_id = 1",
+                [],
+                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()
+            .map_err(|e| Error::Identity(e.to_string()))?;
         let tx = conn.unchecked_transaction()?;
         tx.execute("DELETE FROM devices", [])?;
         tx.execute("DELETE FROM identity", [])?;
         tx.commit()?;
-        Self::create_with_root(conn, SigningKey::from_bytes(root_sk))?;
+        let device = old
+            .map(|(id, sk)| -> Result<([u8; 16], SigningKey), Error> {
+                Ok((
+                    fixed::<16>(&id, "id устройства")?,
+                    SigningKey::from_bytes(&fixed::<32>(&sk, "ключ устройства")?),
+                ))
+            })
+            .transpose()?;
+        Self::create_with_root(conn, SigningKey::from_bytes(root_sk), device)?;
         Ok(())
     }
 
     /// Корневой ключ, ключ устройства и креденшел, подписанный корневым.
     fn create(conn: &Connection) -> Result<(Self, Device), Error> {
         let root = SigningKey::from_bytes(&random::<32>()?);
-        Self::create_with_root(conn, root)
+        Self::create_with_root(conn, root, None)
     }
 
-    fn create_with_root(conn: &Connection, root: SigningKey) -> Result<(Self, Device), Error> {
-        let key = SigningKey::from_bytes(&random::<32>()?);
+    fn create_with_root(
+        conn: &Connection,
+        root: SigningKey,
+        device: Option<([u8; 16], SigningKey)>,
+    ) -> Result<(Self, Device), Error> {
+        let (device_id, key) = match device {
+            Some((id, key)) => (id.to_vec(), key),
+            None => (
+                random::<16>()?.to_vec(),
+                SigningKey::from_bytes(&random::<32>()?),
+            ),
+        };
         let mut credential = DeviceCredential {
             protocol_version: nodus_protocol::PROTOCOL_VERSION,
             aid: aid(&root.verifying_key().to_bytes()).to_vec(),
-            device_id: random::<16>()?.to_vec(),
+            device_id,
             device_pk: key.verifying_key().to_bytes().to_vec(),
             issued_at_s: crate::now_ms() as u64 / 1000,
             expiry_s: 0,
@@ -232,37 +261,159 @@ pub fn parse_recovery_words(words: &str) -> Result<[u8; 32], Error> {
     fixed::<32>(&entropy[..len], "корень")
 }
 
-/// Ссылка привязки нового устройства: корневой ключ аккаунта в hex и адрес
-/// релея, если настроен: `nodus://device#<корень>[@<релей>]`. Показывать только
-/// своему устройству — кто прочитает, тот получит аккаунт.
-pub fn device_link(conn: &Connection, name: &str, relay: Option<&str>) -> Result<String, Error> {
-    let _ = name;
-    let root: Vec<u8> = conn
-        .query_row("SELECT root_sk FROM identity", [], |r| r.get(0))
-        .map_err(|e| Error::Identity(e.to_string()))?;
-    let hex: String = root.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(match relay {
-        Some(r) => format!("nodus://device#{hex}@{r}"),
-        None => format!("nodus://device#{hex}"),
-    })
+/// Ссылка привязки нового устройства и одноразовый ключ старого к ней:
+/// `nodus://device#<AID>.<открытый одноразовый ключ>[@<релей>]`. Корня в ссылке
+/// нет: новое устройство просит доступ, старое подтверждает вручную и передаёт
+/// корень, запечатанный на одноразовый ключ (привязка — `pair_key`).
+#[derive(Clone)]
+pub struct Pairing {
+    pub aid: [u8; 32],
+    pub esk: [u8; 32],
+    pub epk: [u8; 32],
+    /// Когда показали ссылку: жива 10 минут.
+    pub at: std::time::Instant,
 }
 
-/// Разобрать ссылку привязки: `(корневой ключ, релей)`.
-pub fn parse_device_link(s: &str) -> Result<([u8; 32], Option<String>), Error> {
+pub fn start_pairing(conn: &Connection, relay: Option<&str>) -> Result<(String, Pairing), Error> {
+    let aid: [u8; 32] = fixed::<32>(
+        &conn
+            .query_row("SELECT aid FROM identity", [], |r| r.get::<_, Vec<u8>>(0))
+            .map_err(|e| Error::Identity(e.to_string()))?,
+        "AID",
+    )?;
+    let esk = random::<32>()?;
+    let epk = PublicKey::from(&StaticSecret::from(esk)).to_bytes();
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let link = match relay {
+        Some(r) => format!("nodus://device#{}.{}@{r}", hex(&aid), hex(&epk)),
+        None => format!("nodus://device#{}.{}", hex(&aid), hex(&epk)),
+    };
+    Ok((
+        link,
+        Pairing {
+            aid,
+            esk,
+            epk,
+            at: std::time::Instant::now(),
+        },
+    ))
+}
+
+/// Что прочитало новое устройство из ссылки.
+pub struct DeviceLink {
+    pub aid: [u8; 32],
+    pub epk: [u8; 32],
+    pub relay: Option<String>,
+}
+
+pub fn parse_device_link(s: &str) -> Result<DeviceLink, Error> {
     let rest = s
         .strip_prefix("nodus://device#")
         .ok_or_else(|| Error::Invalid("это не ссылка привязки устройства".into()))?;
-    let (hex, relay) = match rest.split_once('@') {
+    let (keys, relay) = match rest.split_once('@') {
         Some((h, r)) => (h, Some(r.to_string())),
         None => (rest, None),
     };
-    let mut root = Vec::with_capacity(32);
-    for i in (0..hex.len()).step_by(2) {
-        let b = u8::from_str_radix(hex.get(i..i + 2).unwrap_or_default(), 16)
-            .map_err(|_| Error::Invalid("корень в ссылке не читается".into()))?;
-        root.push(b);
+    let (aid, epk) = keys
+        .split_once('.')
+        .ok_or_else(|| Error::Invalid("в ссылке привязки нет одноразового ключа".into()))?;
+    let unhex = |h: &str, what: &str| -> Result<[u8; 32], Error> {
+        if h.len() != 64 {
+            return Err(Error::Invalid(format!("{what} в ссылке не читается")));
+        }
+        let mut out = Vec::with_capacity(32);
+        for i in (0..h.len()).step_by(2) {
+            out.push(
+                u8::from_str_radix(h.get(i..i + 2).unwrap_or_default(), 16)
+                    .map_err(|_| Error::Invalid(format!("{what} в ссылке не читается")))?,
+            );
+        }
+        fixed::<32>(&out, what)
+    };
+    Ok(DeviceLink {
+        aid: unhex(aid, "AID")?,
+        epk: unhex(epk, "одноразовый ключ")?,
+        relay,
+    })
+}
+
+/// Ключ канала привязки: ECDH одноразовых ключей двух устройств; оба открытых
+/// ключа и AID — в хэше, ключ уникален для пары устройств.
+pub fn pair_key(esk: &[u8; 32], mine: &[u8; 32], theirs: &[u8; 32], aid: &[u8; 32]) -> [u8; 32] {
+    let ss = StaticSecret::from(*esk)
+        .diffie_hellman(&PublicKey::from(*theirs))
+        .to_bytes();
+    let (a, b) = ordered(mine, theirs);
+    Sha256::new()
+        .chain_update(b"NODUS-PAIR-v1\0")
+        .chain_update(ss)
+        .chain_update(a)
+        .chain_update(b)
+        .chain_update(aid)
+        .finalize()
+        .into()
+}
+
+/// Nonce канала привязки — из открытых одноразовых ключей (уникальна для пары).
+pub fn pair_nonce(epk_a: &[u8; 32], epk_b: &[u8; 32]) -> [u8; 12] {
+    let (a, b) = ordered(epk_a, epk_b);
+    let h: [u8; 32] = Sha256::new()
+        .chain_update(b"NODUS-PAIR-NONCE-v1")
+        .chain_update(a)
+        .chain_update(b)
+        .finalize()
+        .into();
+    h[..12].try_into().expect("12 байт")
+}
+
+/// Пара ключей в порядке байтов — обе стороны считают одинаково.
+fn ordered<'a>(a: &'a [u8; 32], b: &'a [u8; 32]) -> (&'a [u8; 32], &'a [u8; 32]) {
+    if a < b { (a, b) } else { (b, a) }
+}
+
+/// 64 hex-знака → 32 байта.
+pub fn unhex32(s: &str) -> Result<[u8; 32], Error> {
+    if s.len() != 64 {
+        return Err(Error::Invalid("ожидалось 64 hex-знака".into()));
     }
-    Ok((fixed::<32>(&root, "корень")?, relay))
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(s.get(i * 2..i * 2 + 2).unwrap_or_default(), 16)
+            .map_err(|_| Error::Invalid("hex не читается".into()))?;
+    }
+    Ok(out)
+}
+
+/// Корневой ключ аккаунта (для привязки: уходит новому устройству запечатанным).
+pub fn root_secret(conn: &Connection) -> Result<[u8; 32], Error> {
+    fixed::<32>(
+        &conn
+            .query_row("SELECT root_sk FROM identity", [], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })
+            .map_err(|e| Error::Identity(e.to_string()))?,
+        "корень",
+    )
+}
+
+/// Запечатать корень аккаунта ключом канала привязки.
+pub fn seal(key: &[u8; 32], nonce: &[u8; 12], plain: &[u8]) -> Result<Vec<u8>, Error> {
+    use chacha20poly1305::aead::{Aead, KeyInit};
+    use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+    let cipher = ChaCha20Poly1305::new(key.into());
+    cipher
+        .encrypt(Nonce::from_slice(nonce), plain)
+        .map_err(|_| Error::Invalid("не удалось запечатать корень".into()))
+}
+
+/// Распечатать корень аккаунта (ключ канала — `pair_key`).
+pub fn unseal(key: &[u8; 32], nonce: &[u8; 12], sealed: &[u8]) -> Result<Vec<u8>, Error> {
+    use chacha20poly1305::aead::{Aead, KeyInit};
+    use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+    let cipher = ChaCha20Poly1305::new(key.into());
+    cipher
+        .decrypt(Nonce::from_slice(nonce), sealed)
+        .map_err(|_| Error::Invalid("ключ привязки не подошёл".into()))
 }
 
 /// Ссылка приглашения от нашего имени: корневой ключ, креденшел устройства и

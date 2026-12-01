@@ -557,20 +557,24 @@ fn session(
                 send(&out, &RelayFrame::Pong);
             }
             RelayFrame::Open { tag, to, device } => {
+                // К своему аккаунту — канал к своему другому устройству (ADR‑032).
                 let target: Option<Sess> = to
                     .as_slice()
                     .try_into()
                     .ok()
-                    .filter(|t: &Aid| *t != aid)
                     .and_then(|t| {
                         let r = reg.lock().unwrap();
                         match device.as_deref().map(|d| d.try_into()) {
                             // Конкретное устройство: должно быть в сети.
                             Some(Ok(d)) => r.peers.contains_key(&(t, d)).then_some((t, d)),
-                            // Любое устройство аккаунта.
-                            _ => first(&r, &t),
+                            // Любое устройство аккаунта — первое (старейшее), кроме себя.
+                            _ => sessions(&r, &t)
+                                .into_iter()
+                                .filter(|s| *s != sess)
+                                .min_by_key(|s| r.peers.get(s).map_or(u64::MAX, |p| p.generation)),
                         }
-                    });
+                    })
+                    .filter(|t| *t != sess);
                 let opened = target.map(|t| {
                     let mut r = reg.lock().unwrap();
                     let pipe = next_pipe.fetch_add(1, Ordering::Relaxed);

@@ -119,6 +119,8 @@ pub fn view(app: &App) -> El<'_> {
         .into();
     // Слои поверх окна: меню, затем окна «Новый чат», настроек и контакта.
     let overlay = match (app.menu, app.chat_menu) {
+        // Запрос привязки — модально поверх всего.
+        _ if app.pair_request.is_some() => pair_overlay(app),
         (Some(menu), _) => menu_overlay(app, menu),
         (None, Some(menu)) => chat_menu_overlay(app, menu),
         (None, None) if app.viewer.is_some() => viewer_overlay(app),
@@ -588,7 +590,7 @@ fn devices_overlay<'a>(app: &'a App) -> El<'a> {
     let pair: El<'a> = match &d.pair {
         None => sheet_button("Привязать новое устройство…", p, Message::DevicesPair),
         Some(url) => column![
-            sheet_label("Покажите QR своему новому устройству (nodus --pair=<ссылка>): внутри корневой ключ аккаунта", p),
+            sheet_label("Покажите QR своему новому устройству (nodus --profile=<новый> --pair=<ссылка>): оно попросит доступ — подтвердите здесь в течение 10 минут. Корень аккаунта в ссылке не передаётся.", p),
             row![
                 qr_row(app, p),
                 sheet_button("Копировать ссылку", p, Message::DevicesCopied(url.clone())),
@@ -650,6 +652,43 @@ fn devices_overlay<'a>(app: &'a App) -> El<'a> {
         .align_x(Alignment::Center)
         .into();
     Stack::with_children(vec![veil(Message::DevicesClose, true), card]).into()
+}
+
+/// Запрос нового устройства о привязке: имя и короткий ID устройства (сверить
+/// на его экране), «Разрешить» — устройство получит все чаты и ключи аккаунта.
+fn pair_overlay<'a>(app: &'a App) -> El<'a> {
+    let p = app.palette();
+    let r = app.pair_request.as_ref().expect("запрос есть");
+    let card = container(
+        column![
+            text("Новое устройство")
+                .font(theme::SEMIBOLD)
+                .size(16.0)
+                .color(p.window_bold_fg),
+            text(format!(
+                "«{}» ({}) запрашивает доступ к аккаунту по ссылке привязки. Сверьте ID с экраном нового устройства.",
+                r.name, r.device
+            ))
+            .size(12.0)
+            .color(p.window_sub_fg),
+            row![
+                sheet_button("Отклонить", p, Message::PairApprove(false)),
+                sheet_button("Разрешить", p, Message::PairApprove(true)),
+            ]
+            .spacing(10.0),
+        ]
+        .width(420.0)
+        .spacing(10.0),
+    )
+    .padding(16.0)
+    .style(move |_| theme::surface(p.window_bg, 8.0));
+    let card: El<'a> = container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center(Length::Fill)
+        .align_x(Alignment::Center)
+        .into();
+    Stack::with_children(vec![veil(Message::PairApprove(false), true), card]).into()
 }
 
 /// QR нашего приглашения: показать с экрана — собеседник считает камерой.

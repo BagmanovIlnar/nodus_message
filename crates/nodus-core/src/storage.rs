@@ -475,13 +475,14 @@ pub(crate) fn insert_incoming(
     forwarded_from: Option<&str>,
     attachment: Option<&Attachment>,
     from: Option<&[u8]>,
+    device: Option<&[u8]>,
 ) -> Result<Received, Error> {
     let tx = conn.unchecked_transaction()?;
     let known: Option<(i64, String)> = tx
         .query_row(
             "SELECT id, text FROM messages
-             WHERE conversation_id = ?1 AND remote_id = ?2 AND sender_aid IS ?3",
-            params![conversation_id, remote_id, from],
+             WHERE conversation_id = ?1 AND remote_id = ?2 AND sender_aid IS ?3 AND sender_device IS ?4",
+            params![conversation_id, remote_id, from, device],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -492,9 +493,9 @@ pub(crate) fn insert_incoming(
                 .transpose()
                 .map_err(|e| Error::Invalid(format!("вложение: {e}")))?;
             tx.execute(
-                "INSERT INTO messages (conversation_id, sender, at, text, remote_id, edited, forwarded_from, attachment, sender_aid)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![conversation_id, sender, at, text, remote_id, edited as i64, forwarded_from, attachment, from],
+                "INSERT INTO messages (conversation_id, sender, at, text, remote_id, edited, forwarded_from, attachment, sender_aid, sender_device)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![conversation_id, sender, at, text, remote_id, edited as i64, forwarded_from, attachment, from, device],
             )?;
             let id = tx.last_insert_rowid();
             Received::Added(
@@ -880,14 +881,14 @@ pub(crate) fn read_receipts_due(
     conn: &Connection,
     conversation_id: i64,
     read_up_to: i64,
-) -> Result<Vec<(Vec<u8>, i64)>, Error> {
+) -> Result<Vec<ReadDue>, Error> {
     let mut stmt = conn.prepare_cached(
         "UPDATE messages SET read_ack = 1
          WHERE conversation_id = ?1 AND id <= ?2 AND sender <> '' AND read_ack = 0 AND sender_aid IS NOT NULL
-         RETURNING sender_aid, remote_id",
+         RETURNING sender_aid, remote_id, sender_device",
     )?;
     let rows = stmt.query_map(params![conversation_id, read_up_to], |r| {
-        Ok((r.get(0)?, r.get(1)?))
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
     })?;
     rows.map(|r| r.map_err(Error::from)).collect()
 }
@@ -959,14 +960,15 @@ pub(crate) fn edit_remote(
     remote_id: i64,
     text: &str,
     from: Option<&[u8]>,
+    device: Option<&[u8]>,
 ) -> Result<Option<Message>, Error> {
     let text = clean_text(text, true)?;
     let id: Option<i64> = conn
         .query_row(
             "UPDATE messages SET text = ?3, edited = 1
-             WHERE conversation_id = ?1 AND remote_id = ?2 AND sender <> '' AND sender_aid IS ?4
+             WHERE conversation_id = ?1 AND remote_id = ?2 AND sender_aid IS ?4 AND sender_device IS ?5
              RETURNING id",
-            params![conversation_id, remote_id, text, from],
+            params![conversation_id, remote_id, text, from, device],
             |r| r.get(0),
         )
         .optional()?;
@@ -981,12 +983,14 @@ pub(crate) fn delete_remote(
     conversation_id: i64,
     remote_id: i64,
     from: Option<&[u8]>,
+    device: Option<&[u8]>,
 ) -> Result<Option<i64>, Error> {
     let id: Option<i64> = conn
         .query_row(
             "SELECT id FROM messages
-             WHERE conversation_id = ?1 AND remote_id = ?2 AND sender <> '' AND sender_aid IS ?3",
-            params![conversation_id, remote_id, from],
+             WHERE conversation_id = ?1 AND remote_id = ?2 AND sender_aid IS ?3 AND sender_device IS ?4
+             LIMIT 1",
+            params![conversation_id, remote_id, from, device],
             |r| r.get(0),
         )
         .optional()?;
@@ -1041,7 +1045,7 @@ fn parse_reactions(raw: Option<String>) -> rusqlite::Result<Vec<Reaction>> {
 
 /// Сообщение для реакции: оно наше, AID автора (`None` — в личном чате, там
 /// автор один) и его номер у автора.
-type ReactionTarget = (bool, Option<Vec<u8>>, i64);
+type ReactionTarget = (bool, Option<Vec<u8>>, i64, Option<Vec<u8>>);
 
 pub(crate) fn reaction_target(
     conn: &Connection,
@@ -1049,10 +1053,10 @@ pub(crate) fn reaction_target(
 ) -> Result<Option<ReactionTarget>, Error> {
     Ok(conn
         .query_row(
-            "SELECT sender = '', sender_aid, COALESCE(remote_id, id)
+            "SELECT sender = '', sender_aid, COALESCE(remote_id, id), sender_device
              FROM messages WHERE id = ?1",
             [message_id],
-            |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?)
 }
@@ -1063,19 +1067,87 @@ pub(crate) fn message_id_of(
     conn: &Connection,
     conversation_id: i64,
     author: &[u8],
+    device: Option<&[u8]>,
     id: i64,
 ) -> Result<Option<i64>, Error> {
-    // В личном чате `sender_aid` пуст — автор один, поэтому достаточно номера.
+    // Сообщение своего устройства — по своему номеру; чужое или копия с
+    // другого своего — по `(AID, устройство, номер)`; в личном чате `sender_aid`
+    // пуст. У старых строк устройства нет — совпадает любой (тогда оно одно).
     Ok(conn
         .query_row(
             "SELECT id FROM messages WHERE conversation_id = ?1 AND
-               ((sender = '' AND id = ?2) OR
-                (sender <> '' AND remote_id = ?2 AND (sender_aid IS ?3 OR sender_aid IS NULL)))
+               ((sender = '' AND sender_device IS NULL AND id = ?2) OR
+                (remote_id = ?2 AND (sender_aid IS ?3 OR sender_aid IS NULL)
+                 AND (sender_device IS ?4 OR sender_device IS NULL) AND sender_device IS NOT NULL))
              LIMIT 1",
-            params![conversation_id, id, author],
+            params![conversation_id, id, author, device],
             |r| r.get(0),
         )
         .optional()?)
+}
+
+/// Устройство-отправитель сообщения (для квитанций «прочитано» — нумерация у
+/// каждого устройства своя).
+pub(crate) fn remote_device(conn: &Connection, message_id: i64) -> Result<Option<Vec<u8>>, Error> {
+    let device: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT sender_device FROM messages WHERE id = ?1",
+            [message_id],
+            |r| r.get::<_, Option<Vec<u8>>>(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(device)
+}
+
+/// Кому слать «прочитано»: `(AID, номер у автора, устройство автора)`.
+type ReadDue = (Vec<u8>, i64, Option<Vec<u8>>);
+
+/// Удалить настройку.
+pub(crate) fn delete_setting(conn: &Connection, key: &str) -> Result<(), Error> {
+    conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+    Ok(())
+}
+
+/// «Прочитано до» с другого своего устройства — только отметка, без квитанций.
+pub(crate) fn mark_read_up_to(
+    conn: &Connection,
+    conversation_id: i64,
+    up_to: i64,
+) -> Result<Conversation, Error> {
+    conn.execute(
+        "UPDATE conversations SET read_up_to = MAX(read_up_to, ?2) WHERE id = ?1",
+        params![conversation_id, up_to],
+    )?;
+    conversation(conn, conversation_id)?
+        .ok_or_else(|| Error::NotFound(format!("чат {conversation_id}")))
+}
+
+/// Копия сообщения своего другого устройства получила квитанцию: зеркалим
+/// состояние отправителя строкой очереди с конечным состоянием (повторять её
+/// нечего — шлёт устройство-отправитель).
+pub(crate) fn mirror_state(
+    conn: &Connection,
+    conversation_id: i64,
+    device: &[u8],
+    up_to: i64,
+    state: OutboxState,
+) -> Result<Vec<Message>, Error> {
+    conn.execute(
+        "INSERT OR IGNORE INTO outbox (message_id, conversation_id, state)
+         SELECT id, conversation_id, ?4 FROM messages
+          WHERE conversation_id = ?1 AND sender = '' AND sender_device IS ?2 AND remote_id <= ?3
+            AND remote_id IS NOT NULL",
+        params![conversation_id, device, up_to, state as i64],
+    )?;
+    let mut stmt = conn.prepare_cached(&format!(
+        "{} WHERE m.conversation_id = ?1 AND m.sender = '' AND m.sender_device IS ?2 AND m.remote_id <= ?3 AND o.state = ?4",
+        msg_columns!()
+    ))?;
+    let rows = stmt.query_map(params![conversation_id, device, up_to, state as i64], |r| {
+        row_message(r)
+    })?;
+    rows.map(|r| r.map_err(Error::from)).collect()
 }
 
 /// Моя реакция на сообщение (какой эмодзи), если есть.
@@ -1247,6 +1319,16 @@ fn sync_conn(dst: &Connection, src: &Connection) -> Result<(), Error> {
         let rows = st.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
         rows.collect::<Result<_, _>>()?
     };
+    // Настройки этого устройства (приставка файлов, релей, порт, привязка) —
+    // свои: снимок их не меняет.
+    let mine: Vec<(String, String)> = {
+        let mut st = dst.prepare_cached(
+            "SELECT key, value FROM settings WHERE key LIKE 'relay.%' OR key LIKE 'pair.%'
+               OR key IN ('files.prefix', 'net.port')",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<Result<_, _>>()?
+    };
     let tx = dst.unchecked_transaction()?;
     for g in &groups {
         dst.execute("DELETE FROM conversations WHERE group_id = ?1", [g])?;
@@ -1257,6 +1339,8 @@ fn sync_conn(dst: &Connection, src: &Connection) -> Result<(), Error> {
         "reactions",
         "receipts",
         "members",
+        "files",
+        "peer_devices",
         "settings",
     ] {
         let cols: Vec<String> = {
@@ -1295,8 +1379,144 @@ fn sync_conn(dst: &Connection, src: &Connection) -> Result<(), Error> {
             )?;
         }
     }
+    for (k, v) in &mine {
+        dst.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+            [k, v],
+        )?;
+    }
     tx.commit()?;
     Ok(())
+}
+
+/// Чат, где лежит копия сообщения своего устройства с этим номером (догон
+/// вложений: соединение — со своим устройством, не с собеседником).
+pub(crate) fn conversation_of_copy(
+    conn: &Connection,
+    remote_id: i64,
+) -> Result<Option<i64>, Error> {
+    Ok(conn
+        .query_row(
+            "SELECT conversation_id FROM messages WHERE remote_id = ?1 AND sender = '' AND sender_device IS NOT NULL LIMIT 1",
+            [remote_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Сколько сообщений в чате.
+pub(crate) fn count_messages(conn: &Connection, conversation_id: i64) -> Result<i64, Error> {
+    Ok(conn.query_row(
+        "SELECT count(*) FROM messages WHERE conversation_id = ?1",
+        [conversation_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Время последнего сообщения чата (0 — пусто): метка «что было после».
+pub(crate) fn last_message_at(conn: &Connection, conversation_id: i64) -> Result<i64, Error> {
+    Ok(conn.query_row(
+        "SELECT COALESCE(MAX(at), 0) FROM messages WHERE conversation_id = ?1",
+        [conversation_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Строка `messages` для догона.
+#[allow(clippy::type_complexity)]
+type Row = (
+    i64,
+    String,
+    i64,
+    String,
+    Option<i64>,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+);
+
+/// Сколько сообщений в одном пакете догона.
+pub(crate) const CATCH_UP: usize = 200;
+
+/// Сообщения чата после `at` (не служебные), с файлами и реакциями — для своего
+/// устройства, которое их пропустило. Свои помечены ключом этого устройства.
+pub(crate) fn messages_after(
+    conn: &Connection,
+    conversation_id: i64,
+    at: i64,
+    me: &[u8],
+) -> Result<Vec<crate::mls::CatchUp>, Error> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, sender, at, text, remote_id, edited, forwarded_from, attachment, sender_aid, sender_device
+         FROM messages WHERE conversation_id = ?1 AND at > ?2 AND service = 0
+         ORDER BY at, id LIMIT ?3",
+    )?;
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<Row> = stmt
+        .query_map(params![conversation_id, at, CATCH_UP as i64], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (
+        id,
+        sender,
+        at,
+        text,
+        remote_id,
+        edited,
+        forwarded_from,
+        attachment,
+        sender_aid,
+        sender_device,
+    ) in rows
+    {
+        let own = sender.is_empty();
+        let file: Option<crate::mls::FileKeys> = conn
+            .query_row(
+                "SELECT key, nonce, sha256, len FROM files WHERE message_id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let mut st = conn.prepare_cached(
+            "SELECT emoji, aid FROM reactions WHERE message_id = ?1 ORDER BY rowid",
+        )?;
+        let reactions = st
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        out.push(crate::mls::CatchUp {
+            sender,
+            at,
+            text,
+            remote_id: remote_id.unwrap_or(id),
+            edited: edited != 0,
+            forwarded_from,
+            attachment,
+            sender_aid,
+            sender_device: if own {
+                Some(me.to_vec())
+            } else {
+                sender_device
+            },
+            file,
+            reactions,
+        });
+    }
+    Ok(out)
 }
 
 /// Устройство нашего аккаунта, увиденное в группах (ключ устройства).
@@ -1424,6 +1644,14 @@ impl Storage {
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<(), Error> {
         set_setting(&self.conn, key, value)
+    }
+
+    /// Профиль без собеседников и групп: только такой можно привязать к аккаунту
+    /// или восстановить ключом («Избранное» и пустые запросы не в счёт).
+    pub fn is_fresh(&self) -> Result<bool, Error> {
+        Ok(!conversations(&self.conn)?
+            .iter()
+            .any(|c| c.is_secured() || c.kind.is_group()))
     }
 
     /// Новый профиль становится устройством аккаунта с этим корнем (привязка,
@@ -1716,8 +1944,10 @@ pub(crate) fn pending_files(
     from: Option<&[u8]>,
 ) -> Result<Vec<Message>, Error> {
     let mut stmt = conn.prepare_cached(&format!(
-        "{} WHERE m.conversation_id = ?1 AND m.sender <> '' AND f.message_id IS NOT NULL \
-         AND f.got >= 0 AND f.got < f.len + ?2 AND m.sender_aid IS ?3 ORDER BY m.id",
+        // Своё сообщение другого устройства (sender пуст, sender_device задан) —
+        // файл тоже нужно скачать, у отправителя.
+        "{} WHERE m.conversation_id = ?1 AND (m.sender <> '' OR m.sender_device IS NOT NULL) \
+         AND f.message_id IS NOT NULL AND f.got >= 0 AND f.got < f.len + ?2 AND m.sender_aid IS ?3 ORDER BY m.id",
         msg_columns!()
     ))?;
     let rows = stmt.query_map(params![conversation_id, TAG_LEN as i64, from], row_message)?;

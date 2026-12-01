@@ -73,13 +73,42 @@ fn text(n: &mut Node, id: &GroupId, text: &str) -> Vec<u8> {
         .unwrap()
 }
 
+/// Куда перезаходить после неразобравшегося кадра: отстали мы — к автору
+/// (или любому); отстал отправитель — никому; столкновение двух коммитов —
+/// перезаходит больший ключ из пары «наш последний коммит — этот».
+#[test]
+fn fork_target_picks_the_loser() {
+    use crate::engine::fork_target;
+    let (a, b) = (vec![1u8], vec![2u8]);
+    // Наша эпоха 5, кадр из 7 — мы отстали: перезаходим к автору.
+    assert_eq!(
+        fork_target(5, 7, Some(a.clone()), Some(&b)),
+        Some(a.clone())
+    );
+    assert_eq!(fork_target(5, 7, None, Some(&b)), None);
+    // Кадр из старой эпохи — отстал отправитель.
+    assert_eq!(fork_target(5, 3, Some(a.clone()), Some(&b)), None);
+    assert_eq!(fork_target(5, 2, Some(a.clone()), Some(&b)), None);
+    // Столкновение на эпохе 4→5: наш последний коммит сделал b, пришёл коммит a
+    // (a < b) — мы проиграли, перезаходим к a; наоборот — ничего.
+    assert_eq!(
+        fork_target(5, 4, Some(a.clone()), Some(&b)),
+        Some(a.clone())
+    );
+    assert_eq!(fork_target(5, 4, Some(b.clone()), Some(&a)), None);
+    // Тот же коммитёр или неизвестный — ничего.
+    assert_eq!(fork_target(5, 4, Some(a.clone()), Some(&a.clone())), None);
+    assert_eq!(fork_target(5, 4, Some(a.clone()), Some(&Vec::new())), None);
+    assert_eq!(fork_target(5, 4, Some(a), None), None);
+}
+
 /// Доставить кадр участнику: текст приложения, `None` для служебного кадра;
 /// не расшифровался — паника.
 fn accept(n: &mut Node, wire: &[u8]) -> Option<String> {
     match n.mls.decrypt(wire).unwrap() {
-        (_, _, Some(App::Text { text, .. }), _) => Some(text),
-        (_, _, Some(_), _) => panic!("ожидали текст"),
-        (_, _, None, _) => None,
+        (_, _, _, Some(App::Text { text, .. }), _) => Some(text),
+        (_, _, _, Some(_), _) => panic!("ожидали текст"),
+        (_, _, _, None, _) => None,
     }
 }
 

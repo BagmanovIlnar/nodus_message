@@ -19,6 +19,33 @@ use std::rc::Rc;
 /// Набор из ADR-008.
 pub(crate) const SUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
 
+/// Ключи файла: key, nonce, sha256, длина.
+pub(crate) type FileKeys = (Vec<u8>, Vec<u8>, Vec<u8>, u64);
+
+/// Сообщение для догоняющего своего устройства: как лежит у отправляющего.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct CatchUp {
+    pub sender: String,
+    pub at: i64,
+    pub text: String,
+    pub remote_id: i64,
+    pub edited: bool,
+    pub forwarded_from: Option<String>,
+    /// JSON вложения (`Attachment`).
+    pub attachment: Option<String>,
+    pub sender_aid: Option<Vec<u8>>,
+    pub sender_device: Option<Vec<u8>>,
+    /// Файл: ключ, nonce, sha256, длина.
+    pub file: Option<FileKeys>,
+    pub reactions: Vec<(String, Vec<u8>)>,
+}
+
+/// Разобранный кадр: группа, AID и устройство отправителя, содержимое, коммит.
+pub(crate) type Decrypted = (GroupId, Vec<u8>, Option<Vec<u8>>, Option<App>, bool);
+/// Неразобранный кадр: группа, его эпоха, ключ устройства коммитера (для
+/// публичного кадра).
+pub(crate) type Suspect = (GroupId, u64, Option<Vec<u8>>);
+
 /// То, что ездит внутри зашифрованных сообщений MLS (postcard).
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) enum App {
@@ -76,6 +103,8 @@ pub(crate) enum App {
     /// `to`: `id` — его номер, `read` — прочитано, а не просто доставлено.
     GroupAck {
         to: Vec<u8>,
+        /// Устройство автора (нумерация у каждого своя).
+        dev: Option<Vec<u8>>,
         id: i64,
         read: bool,
     },
@@ -83,6 +112,7 @@ pub(crate) enum App {
     /// `None` — снять. Свои реакции автору не нужны: они и так в его базе.
     React {
         to: Vec<u8>,
+        dev: Option<Vec<u8>>,
         id: i64,
         emoji: Option<String>,
     },
@@ -90,6 +120,7 @@ pub(crate) enum App {
     /// пуст — открепить. Состав закрепа общий, ставит его тот, кто закрепил.
     Pin {
         to: Vec<u8>,
+        dev: Option<Vec<u8>>,
         id: i64,
     },
     /// Правка и удаление своего сообщения — по его номеру у отправителя.
@@ -118,6 +149,66 @@ pub(crate) enum App {
     /// Пароль копии базы, которая сейчас придёт новому устройству аккаунта
     /// кадром `SyncBackup` (по этому соединению).
     SyncKey(String),
+    // --- Синхронизация между своими устройствами («группа аккаунта», ADR‑032) ---
+    /// «Что было после?»: `(чат, время последнего сообщения у спросившего)` —
+    /// устройства, у которых есть более поздние сообщения, отвечают `SyncMessages`.
+    SyncNeed {
+        marks: Vec<(i64, i64)>,
+    },
+    /// Сообщения чата после метки спросившего (до 200 за раз; `to` — его ключ).
+    /// Полный пакет → спросивший спрашивает снова.
+    SyncMessages {
+        to: Vec<u8>,
+        conv: i64,
+        items: Vec<CatchUp>,
+    },
+    /// Настройка изменена на другом устройстве (`SYNC_SETTINGS` в движке).
+    SyncSetting {
+        key: String,
+        value: String,
+    },
+    /// Чат прочитан до `up_to` (наша нумерация — общая после снимка).
+    SyncRead {
+        conv: i64,
+        up_to: i64,
+    },
+    /// Чат удалён на другом устройстве: удалить и выйти из группы.
+    SyncDelete {
+        conv: i64,
+    },
+    /// Собеседник прочитал/получил наши сообщения до `up_to` — квитанция
+    /// пришла на другое устройство; `from` — кто прочитал (в группе).
+    SyncReceipt {
+        conv: i64,
+        up_to: i64,
+        read: bool,
+        from: Option<Vec<u8>>,
+    },
+    /// Черновик: `None` — пустой.
+    SyncDraft {
+        conv: i64,
+        text: Option<String>,
+    },
+    /// Флаг чата: 0 закреп, 1 без звука, 2 блокировка, 3 «код сверен».
+    SyncFlag {
+        conv: i64,
+        flag: u8,
+        on: bool,
+    },
+    /// Отзыв своего устройства: выполняет только устройство `by` (наименьший
+    /// ключ среди устройств в сети на взгляд просящего) — иначе два коммита на
+    /// одну эпоху раскалывают группу.
+    RevokeOwn {
+        target: Vec<u8>,
+        by: Vec<u8>,
+    },
+    /// Состояние сообщения `(устройство-отправитель, номер)` изменилось на
+    /// устройстве-отправителе (доставлено/прочитано) — зеркалим на своих.
+    SyncState {
+        conv: i64,
+        id: i64,
+        state: i64,
+    },
 }
 
 // --- Провайдер: RustCrypto + наше SQLite-соединение --------------------------
@@ -560,7 +651,6 @@ impl Mls {
     }
 
     /// Номер эпохи группы.
-    #[cfg(test)]
     pub(crate) fn epoch(&mut self, id: &GroupId) -> Result<u64, Error> {
         let Self {
             groups, provider, ..
@@ -605,10 +695,32 @@ impl Mls {
     ///
     /// Для приложения возвращается и AID отправителя — по нему группа знает,
     /// кто говорит, а личный чат сверяет его с собеседником.
-    pub(crate) fn decrypt(
-        &mut self,
-        wire: &[u8],
-    ) -> Result<(GroupId, Vec<u8>, Option<App>, bool), Error> {
+    /// Кадр, который не разобрался: группа, его эпоха и — для публичного
+    /// сообщения (коммит) — ключ устройства отправителя по индексу листа.
+    pub(crate) fn suspect(&mut self, wire: &[u8]) -> Result<Option<Suspect>, Error> {
+        let Ok(incoming) = MlsMessageIn::tls_deserialize(&mut &wire[..]) else {
+            return Ok(None);
+        };
+        let Ok(message) = incoming.try_into_protocol_message() else {
+            return Ok(None);
+        };
+        let (id, epoch) = (message.group_id().clone(), message.epoch().as_u64());
+        let ProtocolMessage::PublicMessage(public) = message else {
+            return Ok(Some((id, epoch, None)));
+        };
+        let Sender::Member(leaf) = public.sender().clone() else {
+            return Ok(Some((id, epoch, None)));
+        };
+        let Self {
+            groups, provider, ..
+        } = self;
+        let Some(member) = group_mut(groups, provider, &id)?.member_at(leaf) else {
+            return Ok(None);
+        };
+        Ok(Some((id, epoch, Some(member.signature_key.clone()))))
+    }
+
+    pub(crate) fn decrypt(&mut self, wire: &[u8]) -> Result<Decrypted, Error> {
         let incoming = MlsMessageIn::tls_deserialize(&mut &wire[..]).map_err(mls_err)?;
         let message = incoming.try_into_protocol_message().map_err(mls_err)?;
         let id = message.group_id().clone();
@@ -618,6 +730,11 @@ impl Mls {
         let g = group_mut(groups, provider, &id)?;
         let processed = g.process_message(provider, message).map_err(mls_err)?;
         let from = aid_of(processed.credential())?;
+        // Устройство отправителя — ключ подписи его листа (креденшел — только AID).
+        let device = match processed.sender() {
+            Sender::Member(leaf) => g.member_at(*leaf).map(|m| m.signature_key.clone()),
+            _ => None,
+        };
         // Применённый коммит: состав группы изменился — его доносят опоздавшим.
         let mut applied = false;
         let content = match processed.into_content() {
@@ -641,7 +758,7 @@ impl Mls {
             }
             _ => None,
         };
-        Ok((id, from, content, applied))
+        Ok((id, from, device, content, applied))
     }
 }
 

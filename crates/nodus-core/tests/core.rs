@@ -77,6 +77,7 @@ fn migrations_apply_backup_and_checksum() {
             "peers",
             "reactions",
             "requests_forward",
+            "sender_device",
             "trust"
         ],
         "имена без версии, по алфавиту"
@@ -105,6 +106,7 @@ fn migrations_apply_backup_and_checksum() {
              DROP INDEX messages_remote;
              ALTER TABLE messages DROP COLUMN sender_aid;
              ALTER TABLE messages DROP COLUMN read_ack;
+             ALTER TABLE messages DROP COLUMN sender_device;
              CREATE UNIQUE INDEX messages_remote ON messages (conversation_id, remote_id);
              ALTER TABLE conversations DROP COLUMN peer_root;
              ALTER TABLE conversations DROP COLUMN peer_device;
@@ -113,7 +115,7 @@ fn migrations_apply_backup_and_checksum() {
              ALTER TABLE conversations DROP COLUMN accepted;
              ALTER TABLE messages DROP COLUMN forwarded_from;
              DELETE FROM refinery_schema_history
-                 WHERE name IN ('admins', 'groups', 'identity', 'trust', 'requests_forward', 'files', 'reactions', 'peer_devices', 'own_devices');",
+                 WHERE name IN ('admins', 'groups', 'identity', 'trust', 'requests_forward', 'files', 'reactions', 'peer_devices', 'own_devices', 'sender_device');",
         )
         .unwrap();
     drop(open(&path, &key).unwrap());
@@ -129,7 +131,7 @@ fn migrations_apply_backup_and_checksum() {
     assert!(columns(&conn).contains(&"trust".to_string()));
     assert!(columns(&conn).contains(&"accepted".to_string()));
     assert!(tables(&conn).contains(&"members".to_string()));
-    assert_eq!(history(&conn).len(), 11);
+    assert_eq!(history(&conn).len(), 12);
 
     // Контрольная сумма применённой миграции не сошлась — база не открывается.
     conn.execute(
@@ -4201,11 +4203,17 @@ fn new_device_joins_shared_groups_and_revocation_removes_it() {
 #[test]
 fn second_own_device_joins_every_chat_and_gets_the_history() {
     let dir = fresh_dir("devices3");
-    let a = open_in(&dir, "a.db", 1);
-    let b = open_in(&dir, "b.db", 2);
+    let (fa, fa2, fb, fb2) = (
+        dir.join("files-a"),
+        dir.join("files-a2"),
+        dir.join("files-b"),
+        dir.join("files-b2"),
+    );
+    let a = open_files(&dir, "a.db", 1, &fa);
+    let b = open_files(&dir, "b.db", 2, &fb);
     names(&a, &b);
     let (mut ea, mut eb) = (a.subscribe(), b.subscribe());
-    let addr_a = listening(&a);
+    let _ = listening(&a);
     let _ = listening(&b);
     let (url, _) = invite(&a);
     let Reply::Ok = b.call_blocking(Command::Connect { target: url }).unwrap() else {
@@ -4215,6 +4223,16 @@ fn second_own_device_joins_every_chat_and_gets_the_history() {
     let conv_a = secured(&mut ea);
     send(&a, conv_a.id, "привет");
     send(&a, conv_a.id, "как дела");
+    // Вложение: уходит с копией базы на новое устройство.
+    let plain: Vec<u8> = (0..70_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let path = dir.join("док.txt");
+    std::fs::write(&path, &plain).unwrap();
+    a.call_blocking(Command::SendFile {
+        conversation_id: conv_a.id,
+        path,
+        text: "файл".into(),
+    })
+    .unwrap();
     a.call_blocking(Command::CreateGroup {
         name: "Пятница".into(),
         members: vec![conv_a.id],
@@ -4227,25 +4245,129 @@ fn second_own_device_joins_every_chat_and_gets_the_history() {
     send(&a, ga.id, "в группе");
     wait_until(&mut eb, |d| matches!(d, EventData::MessageAdded(_)));
 
-    // Алиса №2: тот же корень, пустая база; звонит первой.
-    let root: [u8; 32] = raw(&dir.join("a.db"), &[1; 32])
-        .query_row("SELECT root_sk FROM identity", [], |r| r.get(0))
+    // Релей: по его каналу идёт привязка (своё устройство видно как Joined).
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = nodus_relay::serve(listener).unwrap();
+    let relay_addr = relay.local_addr().unwrap().to_string();
+    for (e, r) in [(&a, &mut ea), (&b, &mut eb)] {
+        e.call_blocking(Command::SetSetting {
+            key: "relay.address".into(),
+            value: relay_addr.clone(),
+        })
         .unwrap();
+        wait_until(r, |d| {
+            matches!(
+                d,
+                EventData::Relay {
+                    connected: true,
+                    ..
+                }
+            )
+        });
+    }
+    let root_hex: String = raw(&dir.join("a.db"), &[1; 32])
+        .query_row("SELECT hex(root_sk) FROM identity", [], |r| r.get(0))
+        .unwrap();
+    let Reply::Invite(link) = a.call_blocking(Command::PairInvite).unwrap() else {
+        unreachable!()
+    };
+    assert!(!link.contains(&root_hex), "корня в ссылке нет");
+    let parsed = nodus_core::parse_device_link(&link).unwrap();
+    assert!(link.contains(&relay_addr));
+    assert!(nodus_core::parse_device_link("nodus://device#zz.ww").is_err());
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    // Алиса №2: пустая база, ссылка привязки — в настройках (так делает --pair).
     drop(Storage::open_with_key(dir.join("a2.db").to_str().unwrap(), &[3; 32]).unwrap());
-    Identity::adopt_root(&raw(&dir.join("a2.db"), &[3; 32]), &root).unwrap();
-    let a2 = open_in(&dir, "a2.db", 3);
-    let (mut ea2, mut eb2) = (a.subscribe(), b.subscribe());
-    let Reply::Ok = a2
-        .call_blocking(Command::Connect { target: addr_a })
-        .unwrap()
+    let s = Storage::open_with_key(dir.join("a2.db").to_str().unwrap(), &[3; 32]).unwrap();
+    for (k, v) in [
+        ("pair.target", hex(&parsed.aid)),
+        ("pair.epk", hex(&parsed.epk)),
+        ("relay.address", relay_addr.clone()),
+    ] {
+        s.set_setting(k, &v).unwrap();
+    }
+    drop(s);
+    let a2 = open_files(&dir, "a2.db", 3, &fa2);
+    let mut ea2 = a.subscribe();
+    // Запрос доступа: сначала отказ — новое устройство узнаёт и сдаётся.
+    let EventData::PairRequest { conn_id, .. } =
+        wait_until(&mut ea2, |d| matches!(d, EventData::PairRequest { .. }))
     else {
         unreachable!()
     };
-    let synced = wait_until(
+    a.call_blocking(Command::PairApprove {
+        conn_id,
+        approve: false,
+    })
+    .unwrap();
+    wait_until(
+        &mut a2.subscribe(),
+        |d| matches!(d, EventData::Notice(n) if n.contains("отклонена")),
+    );
+    assert!(
+        a.call_blocking(Command::PairApprove {
+            conn_id,
+            approve: true
+        })
+        .is_err()
+    );
+    drop(a2);
+    // Вторая ссылка — разрешение: корень приезжает запечатанным, дальше — сами.
+    let Reply::Invite(link) = a.call_blocking(Command::PairInvite).unwrap() else {
+        unreachable!()
+    };
+    let parsed = nodus_core::parse_device_link(&link).unwrap();
+    let s = Storage::open_with_key(dir.join("a2.db").to_str().unwrap(), &[3; 32]).unwrap();
+    let temp_aid: Vec<u8> = raw(&dir.join("a2.db"), &[3; 32])
+        .query_row("SELECT aid FROM identity", [], |r| r.get(0))
+        .unwrap();
+    for (k, v) in [
+        ("pair.target", hex(&parsed.aid)),
+        ("pair.epk", hex(&parsed.epk)),
+    ] {
+        s.set_setting(k, &v).unwrap();
+    }
+    drop(s);
+    let a2 = open_files(&dir, "a2.db", 3, &fa2);
+    let (mut ea2, mut eb2) = (a.subscribe(), b.subscribe());
+    let mut ea2n = a2.subscribe();
+    let EventData::PairRequest {
+        conn_id, device, ..
+    } = wait_until(&mut ea2, |d| matches!(d, EventData::PairRequest { .. }))
+    else {
+        unreachable!()
+    };
+    let Reply::Devices(own) = a.call_blocking(Command::OwnDevices).unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(
+        device.chars().filter(|c| *c != ' ').count(),
+        16,
+        "короткий ID устройства: {device}"
+    );
+    let _ = own;
+    a.call_blocking(Command::PairApprove {
+        conn_id,
+        approve: true,
+    })
+    .unwrap();
+    let temp_short = nodus_core::fingerprint(&temp_aid);
+    wait_until(
+        &mut ea2n,
+        |d| matches!(d, EventData::Notice(n) if n.contains("привязано")),
+    );
+    let Reply::Identity(i2) = a2.call_blocking(Command::GetIdentity).unwrap() else {
+        unreachable!()
+    };
+    let Reply::Identity(i1) = a.call_blocking(Command::GetIdentity).unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(i1.fingerprint, i2.fingerprint, "тот же аккаунт");
+    assert_ne!(i1.fingerprint, temp_short, "временный AID сменён");
+    wait_until(
         &mut a2.subscribe(),
         |d| matches!(d, EventData::Notice(n) if n.contains("перенесены")),
     );
-    let _ = synced;
     wait_until(
         &mut ea2,
         |d| matches!(d, EventData::Notice(n) if n.contains("Привязано")),
@@ -4261,6 +4383,10 @@ fn second_own_device_joins_every_chat_and_gets_the_history() {
     assert!(
         !titles.contains(&"Мои устройства"),
         "группа аккаунта не в списке"
+    );
+    assert!(
+        !titles.iter().any(|t| t.starts_with("Алиса")),
+        "собеседник-времянка не остался: {titles:?}"
     );
     let conv_a2 = list.iter().find(|c| c.title == "Боб").unwrap().clone();
     let g_a2 = list.iter().find(|c| c.title == "Пятница").unwrap().clone();
@@ -4281,28 +4407,81 @@ fn second_own_device_joins_every_chat_and_gets_the_history() {
         .iter()
         .map(|m| m.text.clone())
         .collect();
-    assert_eq!(texts, vec!["привет", "как дела"], "история перенесена");
+    assert_eq!(
+        texts,
+        vec!["привет", "как дела", "файл"],
+        "история перенесена"
+    );
     assert!(
         members(&a2, g_a2.id).contains(&"Боб".to_string()),
         "состав группы перенесён"
     );
-
-    // Новое устройство само дозванивается знакомым (в жизни — релей: Joined).
-    let mut ea2b = a2.subscribe();
-    let Reply::Ok = a2
-        .call_blocking(Command::Reconnect {
-            conversation_id: conv_a2.id,
-        })
+    // Вложение приехало с копией: читается целиком.
+    let file_id = history(&a2, conv_a2.id)
+        .into_iter()
+        .find(|m| m.text == "файл")
         .unwrap()
-    else {
+        .id;
+    let Reply::File(got) = a2.call_blocking(Command::ReadFile { id: file_id }).unwrap() else {
         unreachable!()
     };
-    wait_until(&mut ea2b, |d| {
-        matches!(d, EventData::Presence { online: true, .. })
-    });
-    assert!(contact(&a, conv_a.id).devices.iter().all(|d| d.online));
+    assert_eq!(got, plain, "вложение перенесено");
 
-    // Новое приходит обоим; со второго — Бобу.
+    // Живая синхронизация: настройки, прочитано, черновик, флаги.
+    let mut ea2s = a2.subscribe();
+    a.call_blocking(Command::SetSetting {
+        key: "theme".into(),
+        value: "night".into(),
+    })
+    .unwrap();
+    wait_until(
+        &mut ea2s,
+        |d| matches!(d, EventData::SettingsChanged(k, v) if k == "theme" && v == "night"),
+    );
+    assert_eq!(
+        settings(&a2).get("theme").map(String::as_str),
+        Some("night")
+    );
+    send(&b, conv_b.id, "прочитай меня");
+    wait_until(
+        &mut ea2s,
+        |d| matches!(d, EventData::MessageAdded(m) if m.text == "прочитай меня"),
+    );
+    a.call_blocking(Command::MarkRead {
+        conversation_id: conv_a.id,
+    })
+    .unwrap();
+    let read = wait_until(
+        &mut ea2s,
+        |d| matches!(d, EventData::ConversationUpdated(c) if c.id == conv_a2.id && c.draft.is_none()),
+    );
+    let EventData::ConversationUpdated(c) = read else {
+        unreachable!()
+    };
+    assert!(
+        c.read_up_to >= history(&a2, conv_a2.id).last().unwrap().id,
+        "прочитано перенесено: {:?}",
+        c.read_up_to
+    );
+    a.call_blocking(Command::SetDraft {
+        conversation_id: conv_a.id,
+        draft: Some("черновик с первого".into()),
+    })
+    .unwrap();
+    wait_until(
+        &mut ea2s,
+        |d| matches!(d, EventData::ConversationUpdated(c) if c.id == conv_a2.id && c.draft.is_some()),
+    );
+    assert_eq!(
+        storage_draft(&a2, conv_a2.id).as_deref(),
+        Some("черновик с первого"),
+        "черновик перенесён"
+    );
+    assert_ne!(settings(&a2)["files.prefix"], settings(&a)["files.prefix"]);
+    for k in ["theme", "locale"] {
+        assert_eq!(settings(&a2).get(k), settings(&a).get(k), "настройка {k}");
+    }
+    // Свои устройства в сети: сообщения второго — справа и на первом.
     send(&b, conv_b.id, "всем устройствам Алисы");
     assert!(matches!(
         wait_until(
@@ -4312,6 +4491,14 @@ fn second_own_device_joins_every_chat_and_gets_the_history() {
         EventData::MessageAdded(_)
     ));
     send(&a2, conv_a2.id, "со второго");
+    let mine = wait_until(
+        &mut ea2,
+        |d| matches!(d, EventData::MessageAdded(m) if m.text == "со второго"),
+    );
+    let EventData::MessageAdded(m) = mine else {
+        unreachable!()
+    };
+    assert!(m.sender.is_empty(), "сообщение своего устройства — своё");
     assert!(matches!(
         wait_until(
             &mut eb2,
@@ -4328,6 +4515,185 @@ fn second_own_device_joins_every_chat_and_gets_the_history() {
         EventData::MessageAdded(_)
     ));
 
+    // Новый чат после привязки: Боб №2 через приглашение → второе устройство
+    // Алисы входит в новый диалог само.
+    let root_b: [u8; 32] = raw(&dir.join("b.db"), &[2; 32])
+        .query_row("SELECT root_sk FROM identity", [], |r| r.get(0))
+        .unwrap();
+    drop(Storage::open_with_key(dir.join("b2.db").to_str().unwrap(), &[4; 32]).unwrap());
+    Identity::adopt_root(&raw(&dir.join("b2.db"), &[4; 32]), &root_b).unwrap();
+    let b2 = open_files(&dir, "b2.db", 4, &fb2);
+    let mut eb2n = b2.subscribe();
+    b2.call_blocking(Command::SetSetting {
+        key: "relay.address".into(),
+        value: relay_addr.clone(),
+    })
+    .unwrap();
+    wait_until(&mut eb2n, |d| {
+        matches!(
+            d,
+            EventData::Relay {
+                connected: true,
+                ..
+            }
+        )
+    });
+    wait_until(
+        &mut b2.subscribe(),
+        |d| matches!(d, EventData::Notice(n) if n.contains("перенесены")),
+    );
+    // Новый чат Алисы с Чарли — второе устройство Алисы получает его тоже.
+    let c = open_in(&dir, "c.db", 5);
+    c.call_blocking(Command::SetSetting {
+        key: "profile.name".into(),
+        value: "Чарли".into(),
+    })
+    .unwrap();
+    let (url_c, _) = invite(&c);
+    let _ = listening(&c);
+    a.call_blocking(Command::Connect { target: url_c }).unwrap();
+    let mut ec = c.subscribe();
+    let conv_c = secured(&mut ec);
+    let mut ea2c = a2.subscribe();
+    wait_until(
+        &mut ea2c,
+        |d| matches!(d, EventData::ConversationUpdated(c) if c.title == "Чарли"),
+    );
+    send(&c, conv_c.id, "новый чат — обоим");
+    assert!(matches!(
+        wait_until(
+            &mut ea2c,
+            |d| matches!(d, EventData::MessageAdded(m) if m.text == "новый чат — обоим")
+        ),
+        EventData::MessageAdded(_)
+    ));
+
+    // Долго офлайн: второе устройство закрыто, чат живёт; вернулось — спросило
+    // «что было после» и получило пропущенное (сообщения обоих, вложение, реакции).
+    drop(a2);
+    send(&b, conv_b.id, "пока тебя не было");
+    send(&a, conv_a.id, "и это ты пропустил");
+    let bob_msg = history(&b, conv_b.id)
+        .into_iter()
+        .find(|m| m.text == "пока тебя не было")
+        .unwrap();
+    b.call_blocking(Command::React {
+        conversation_id: conv_b.id,
+        message_id: bob_msg.id,
+        emoji: "🎉".into(),
+        on: true,
+    })
+    .unwrap();
+    let missed_file = dir.join("ещё.txt");
+    std::fs::write(&missed_file, "пропущенный файл".as_bytes()).unwrap();
+    a.call_blocking(Command::SendFile {
+        conversation_id: conv_a.id,
+        path: missed_file,
+        text: "файл офлайн".into(),
+    })
+    .unwrap();
+    send(&b, gb.id, "группа без тебя");
+    let a2 = open_files(&dir, "a2.db", 3, &fa2);
+    let mut ea2_back = a2.subscribe();
+    let mut seen = std::collections::BTreeSet::new();
+    wait_until(&mut ea2_back, |d| match d {
+        EventData::MessageAdded(m) => {
+            seen.insert(m.text.clone());
+            [
+                "пока тебя не было",
+                "и это ты пропустил",
+                "файл офлайн",
+                "группа без тебя",
+            ]
+            .iter()
+            .all(|t| seen.contains(*t))
+        }
+        _ => false,
+    });
+    // Реакция Боба на своё сообщение доехала с пакетом (проверяем в базе).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !history(&a2, conv_a2.id)
+        .iter()
+        .any(|m| m.text == "пока тебя не было" && m.reactions.iter().any(|r| r.emoji == "🎉"))
+    {
+        assert!(std::time::Instant::now() < deadline, "реакция не догнана");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // Вложение докачивается с первого устройства — ждём готовности.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let m = history(&a2, conv_a2.id)
+            .into_iter()
+            .find(|m| m.text == "файл офлайн")
+            .unwrap();
+        if m.file == Some(FileState::Ready) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "вложение не догнано: {:?}",
+            m.file
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let missed_id = history(&a2, conv_a2.id)
+        .into_iter()
+        .find(|m| m.text == "файл офлайн")
+        .unwrap()
+        .id;
+    let Reply::File(got) = a2
+        .call_blocking(Command::ReadFile { id: missed_id })
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(got, "пропущенный файл".as_bytes(), "вложение догнано");
+
+    // Перезаход после раскола эпохи (инъекция `rejoin_group`): второе устройство
+    // просит первое убрать и добавить свой лист — Welcome, и чат жив.
+    let gid = conv_a.group_id.clone().unwrap();
+    let Reply::Devices(own) = a.call_blocking(Command::OwnDevices).unwrap() else {
+        unreachable!()
+    };
+    assert!(
+        own.iter().any(|d| d.me && d.device_pk != a_aid_device(&a2)),
+        "своё устройство в списке — по ключу устройства"
+    );
+    // Подписки — до перезахода: кто его выполнит (Боб или первое устройство), не важно.
+    let (mut ea_r, mut eb_r) = (a.subscribe(), b.subscribe());
+    let mut ea2_r = a2.subscribe();
+    a2.knobs().rejoin_group(&gid);
+    wait_either(
+        &mut ea_r,
+        &mut eb_r,
+        |d| matches!(d, EventData::Notice(n) if n.contains("перезаходит")),
+    );
+    wait_until(
+        &mut ea2_r,
+        |d| matches!(d, EventData::ConversationUpdated(c) if c.id == conv_a2.id),
+    );
+    send(&a2, conv_a2.id, "после перезахода");
+    assert!(matches!(
+        wait_until(
+            &mut eb2,
+            |d| matches!(d, EventData::MessageAdded(m) if m.text == "после перезахода")
+        ),
+        EventData::MessageAdded(_)
+    ));
+    send(&b, conv_b.id, "Боб — после перезахода");
+    assert!(matches!(
+        wait_until(
+            &mut ea2_r,
+            |d| matches!(d, EventData::MessageAdded(m) if m.text == "Боб — после перезахода")
+        ),
+        EventData::MessageAdded(_)
+    ));
+    assert_eq!(
+        contact(&a, conv_a.id).safety_code,
+        contact(&a2, conv_a2.id).safety_code,
+        "код безопасности не изменился"
+    );
+
     // Список устройств и ссылка привязки.
     let Reply::Devices(mut own) = a.call_blocking(Command::OwnDevices).unwrap() else {
         unreachable!()
@@ -4335,10 +4701,6 @@ fn second_own_device_joins_every_chat_and_gets_the_history() {
     assert_eq!(own.len(), 2);
     let pk2 = own.drain(..).find(|d| !d.me).unwrap().device_pk;
     assert!(own_devices_online(&a));
-    let Reply::Invite(link) = a.call_blocking(Command::PairInvite).unwrap() else {
-        unreachable!()
-    };
-    assert_eq!(nodus_core::parse_device_link(&link).unwrap().0, root);
 
     // Отзыв своего устройства: оно узнаёт, Боб по-прежнему получает.
     let mut ea2c = a2.subscribe();
@@ -4374,7 +4736,69 @@ fn second_own_device_joins_every_chat_and_gets_the_history() {
         ),
         EventData::MessageAdded(_)
     ));
+    // Отозванное устройство не возвращается, даже пересоздавшись с тем же корнем.
+    drop(a2);
+    let _a2 = open_files(&dir, "a2.db", 3, &fa2);
+    let mut ea2r = a.subscribe();
+    wait_until(
+        &mut ea2r,
+        |d| matches!(d, EventData::Notice(n) if n.contains("пыталось вернуться")),
+    );
+    let Reply::Devices(own) = a.call_blocking(Command::OwnDevices).unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(own.iter().filter(|d| !d.revoked).count(), 1);
     let _ = gb;
+}
+
+/// Ждать событие, подходящее под предикат, в любом из двух подписчиков.
+fn wait_either(
+    a: &mut tokio::sync::broadcast::Receiver<Event>,
+    b: &mut tokio::sync::broadcast::Receiver<Event>,
+    mut pred: impl FnMut(&EventData) -> bool,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        for rx in [&mut *a, &mut *b] {
+            match rx.try_recv() {
+                Ok(ev) => {
+                    if pred(&ev.data) {
+                        return;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {}
+                Err(e) => panic!("события недоступны: {e}"),
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "движок не прислал ожидаемое событие"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Ключ устройства движка — из «Мои устройства» (помечено «это»).
+fn a_aid_device(e: &Engine) -> Vec<u8> {
+    let Reply::Devices(own) = e.call_blocking(Command::OwnDevices).unwrap() else {
+        unreachable!()
+    };
+    own.into_iter().find(|d| d.me).unwrap().device_pk
+}
+
+fn settings(e: &Engine) -> std::collections::BTreeMap<String, String> {
+    let Reply::Settings(s) = e.call_blocking(Command::GetSettings).unwrap() else {
+        unreachable!()
+    };
+    s
+}
+
+/// Черновик чата прямо из базы движка (`ListMessages` его не отдаёт).
+fn storage_draft(e: &Engine, conversation_id: i64) -> Option<String> {
+    let Reply::Conversations(list) = e.call_blocking(Command::ListConversations).unwrap() else {
+        unreachable!()
+    };
+    list.iter().find(|c| c.id == conversation_id)?.draft.clone()
 }
 
 fn own_devices_online(e: &Engine) -> bool {
