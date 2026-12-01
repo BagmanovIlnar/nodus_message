@@ -69,12 +69,13 @@ jobs:
         name: zip (exe)
         run: Compress-Archive -Path target/release/nodus.exe,target/release/nodus-relay.exe -DestinationPath "target/nodus-$VERSION-windows-${{ matrix.arch }}.zip"
 
+      # У каждой ОС свой набор файлов: nullglob — лишние маски раскрываются в пустоту, а не в буквальные имена.
       - name: Собрать в dist/
         shell: bash
         run: |
+          shopt -s nullglob
           mkdir dist
-          cp target/nodus-*.zip target/nodus-*.dmg target/nodus-*.tar.gz dist/
-          cp target/debian/*.deb target/generate-rpm/*.rpm dist/ || true
+          cp target/nodus-*.{zip,dmg,tar.gz} target/debian/*.deb target/generate-rpm/*.rpm dist/
           ls -la dist
       - uses: actions/upload-artifact@v4
         with:
