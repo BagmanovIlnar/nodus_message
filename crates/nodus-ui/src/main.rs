@@ -199,7 +199,16 @@ pub enum Message {
     ContactConfirm(i64),
     ContactBlock(i64, bool),
     ContactDelete(i64),
+    /// Отозвать устройство собеседника.
+    RevokeDevice(i64, Vec<u8>),
     CopyInvite(String),
+    /// «Мои устройства»: список, привязка нового (QR), ключ восстановления.
+    DevicesOpen,
+    DevicesClose,
+    DevicesPair,
+    DevicesRecovery,
+    RevokeOwnDevice(Vec<u8>),
+    DevicesCopied(String),
     /// Фокус в поле ввода — следующим шагом, после перерисовки (сразу после
     /// закрытия окна «Новый чат» фокус полю не отдаётся).
     FocusComposer,
@@ -434,6 +443,8 @@ fn command(conv: i64, core: bool, c: &Change) -> Option<Command> {
 pub struct DevicesSheet {
     pub devices: Vec<nodus_core::OwnDevice>,
     pub pair: Option<String>,
+    pub recovery: Option<String>,
+    pub copied: Option<String>,
 }
 
 pub struct App {
@@ -541,6 +552,8 @@ struct Shot {
     frames: u32,
     /// Ждать «Информацию о контакте» (снимок с `--contact`).
     wait_contact: bool,
+    /// Снимок «Мои устройства» (с `--devices`): ждать QR и ключ восстановления.
+    wait_devices: bool,
     /// Ждать первого настоящего контакта (снимок с `--wait-chat`).
     wait_chat: bool,
     /// Открыть просмотрщик последней картинки (снимок с `--viewer`).
@@ -593,6 +606,12 @@ struct Args {
     relay: Option<String>,
     /// Восстановить профиль из копии (с `--passphrase`) и выйти.
     restore: Option<PathBuf>,
+    /// Снимок «Мои устройства».
+    devices: bool,
+    /// Привязка нового устройства: ссылка `nodus://device#…` с экрана старого.
+    pair: Option<String>,
+    /// Восстановление аккаунта ключом восстановления (24 слова).
+    recover: Option<String>,
     passphrase: Option<String>,
     /// Язык интерфейса на этот запуск (`ru`/`en`), иначе — настройка `ui.lang`.
     lang: Option<String>,
@@ -623,10 +642,13 @@ fn parse_args() -> Args {
             "--settings" => args.settings = true,
             "--group" => args.group = true,
             "--contact" => args.contact = true,
+            "--devices" => args.devices = true,
             "--wait-chat" => args.wait_chat = true,
             "--connect" => args.connect = value(),
             "--relay" => args.relay = value(),
             "--restore" => args.restore = value().map(PathBuf::from),
+            "--pair" => args.pair = value(),
+            "--recover" => args.recover = value(),
             "--passphrase" => args.passphrase = value(),
             "--chat" => args.chat = value().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--shot" => args.shot = value().map(PathBuf::from),
@@ -749,6 +771,7 @@ impl App {
                 path,
                 frames: 0,
                 wait_contact: args.contact,
+                wait_devices: args.devices,
                 wait_chat: args.wait_chat,
                 viewer: args.viewer,
             }),
@@ -1599,6 +1622,14 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 if shot.wait_contact && app.contact.is_none() {
                     return Task::none();
                 }
+                if shot.wait_devices
+                    && app
+                        .devices
+                        .as_ref()
+                        .is_none_or(|d| d.pair.is_none() || d.recovery.is_none())
+                {
+                    return Task::none();
+                }
                 if shot.wait_chat && app.chats.iter().all(|c| !c.core || c.trust.is_none()) {
                     return Task::none();
                 }
@@ -1697,6 +1728,11 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             Reply::Devices(devices) => {
                 if let Some(d) = app.devices.as_mut() {
                     d.devices = devices;
+                }
+            }
+            Reply::Text(words) => {
+                if let Some(d) = app.devices.as_mut() {
+                    d.recovery = Some(words);
                 }
             }
             Reply::Conversation(c) => {
@@ -2167,6 +2203,32 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::ContactClose => app.contact = None,
+        Message::RevokeDevice(id, pk) => {
+            return call(
+                &app.engine,
+                Command::RevokeDevice {
+                    conversation_id: id,
+                    device_pk: pk,
+                },
+            );
+        }
+        Message::DevicesOpen => {
+            app.devices = Some(DevicesSheet::default());
+            return call(&app.engine, Command::OwnDevices);
+        }
+        Message::DevicesClose => app.devices = None,
+        Message::DevicesPair => return call(&app.engine, Command::PairInvite),
+        Message::DevicesRecovery => return call(&app.engine, Command::RecoveryKey),
+        Message::RevokeOwnDevice(pk) => {
+            let task = call(&app.engine, Command::RevokeOwnDevice { device_pk: pk });
+            return Task::batch([task, call(&app.engine, Command::OwnDevices)]);
+        }
+        Message::DevicesCopied(s) => {
+            if let Some(d) = app.devices.as_mut() {
+                d.copied = Some(s.clone());
+            }
+            return iced::clipboard::write(s);
+        }
         Message::ContactConfirm(id) => {
             return call(
                 &app.engine,
@@ -2942,6 +3004,29 @@ fn main() -> iced::Result {
         eprintln!("nodus: не удалось открыть базу: {e}");
         std::process::exit(1);
     });
+    // `--pair=<ссылка>` или `--recover=<слова>`: этот профиль — устройство
+    // аккаунта с тем же корнем; дальше движок сам дозвонится своим через релей.
+    let setup = if let Some(words) = &args.recover {
+        nodus_core::parse_recovery_words(words).map(|root| (root, None))
+    } else if let Some(link) = &args.pair {
+        nodus_core::parse_device_link(link)
+    } else {
+        Ok(([0u8; 32], None))
+    }
+    .and_then(|(root, relay)| {
+        if args.recover.is_none() && args.pair.is_none() {
+            return Ok(());
+        }
+        storage.adopt_root(&root)?;
+        if let Some(relay) = relay.filter(|r| !r.is_empty()) {
+            storage.set_setting("relay", &relay)?;
+        }
+        Ok(())
+    });
+    if let Err(e) = setup {
+        eprintln!("nodus: привязка не удалась: {e}");
+        std::process::exit(1);
+    }
     // Вложения лежат рядом с базой профиля (в демо — во временном каталоге запуска).
     let files_dir = if args.shot.is_some() || args.demo {
         std::env::temp_dir().join(format!("nodus-demo-{}", std::process::id()))
@@ -3060,6 +3145,15 @@ fn main() -> iced::Result {
                         Task::batch([
                             call(engine, Command::GetIdentity),
                             call(engine, Command::StorageStats),
+                        ])
+                    } else {
+                        Task::none()
+                    },
+                    if args.devices {
+                        Task::batch([
+                            Task::done(Message::DevicesOpen),
+                            Task::done(Message::DevicesPair),
+                            Task::done(Message::DevicesRecovery),
                         ])
                     } else {
                         Task::none()

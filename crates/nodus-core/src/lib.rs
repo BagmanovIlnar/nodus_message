@@ -16,7 +16,10 @@ mod relay;
 mod storage;
 
 pub use engine::{Command, Engine, Error, Event, EventData, Reply, Result, next_event};
-pub use identity::{Identity, IdentityInfo, device_link, fingerprint, parse_device_link, short_id};
+pub use identity::{
+    Identity, IdentityInfo, device_link, fingerprint, parse_device_link, parse_recovery_words,
+    recovery_words, short_id,
+};
 pub use model::*;
 pub use storage::{OwnDevice, SearchHit, Storage, default_db_path, human_len};
 

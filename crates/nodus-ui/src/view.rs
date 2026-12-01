@@ -128,6 +128,7 @@ pub fn view(app: &App) -> El<'_> {
         (None, None) if app.dialog.is_some() => dialog_overlay(app),
         (None, None) if app.settings.is_some() => settings_overlay(app),
         (None, None) if app.contact.is_some() => contact_overlay(app),
+        (None, None) if app.devices.is_some() => devices_overlay(app),
         (None, None) => return body,
     };
     Stack::with_children(vec![body, overlay]).into()
@@ -493,6 +494,164 @@ fn invite_row<'a>(app: &'a App, p: Palette) -> El<'a> {
     .into()
 }
 
+/// Строка списка устройств (свои или собеседника).
+#[derive(Clone)]
+struct DeviceRow {
+    short_id: String,
+    device_pk: Vec<u8>,
+    revoked: bool,
+    me: bool,
+    online: bool,
+}
+
+impl From<&nodus_core::OwnDevice> for DeviceRow {
+    fn from(d: &nodus_core::OwnDevice) -> Self {
+        Self {
+            short_id: nodus_core::short_id(&d.device_pk),
+            device_pk: d.device_pk.clone(),
+            revoked: d.revoked,
+            me: d.me,
+            online: d.online,
+        }
+    }
+}
+
+impl From<&nodus_core::DeviceInfo> for DeviceRow {
+    fn from(d: &nodus_core::DeviceInfo) -> Self {
+        Self {
+            short_id: d.short_id.clone(),
+            device_pk: d.device_pk.clone(),
+            revoked: d.revoked,
+            me: false,
+            online: d.online,
+        }
+    }
+}
+
+/// Список устройств (своих или собеседника): короткий ID, состояние, отзыв.
+fn devices_list<'a>(
+    p: Palette,
+    devices: &[DeviceRow],
+    revoke: impl Fn(Vec<u8>) -> Message,
+) -> El<'a> {
+    let rows: Vec<El<'a>> = devices
+        .iter()
+        .map(|d| {
+            let status = if d.revoked {
+                "отозвано"
+            } else if d.me {
+                "это устройство"
+            } else if d.online {
+                "в сети"
+            } else {
+                "не в сети"
+            };
+            let color = if d.revoked {
+                p.window_sub_fg
+            } else if d.me || d.online {
+                p.accent
+            } else {
+                p.window_sub_fg
+            };
+            let mut row = row![
+                text(d.short_id.as_str())
+                    .font(theme::MONO)
+                    .size(13.0)
+                    .color(if d.revoked {
+                        p.window_sub_fg
+                    } else {
+                        p.window_fg
+                    }),
+                text(status).size(12.0).color(color),
+            ]
+            .spacing(8.0)
+            .align_y(Alignment::Center);
+            if !d.me && !d.revoked {
+                row = row.push(sheet_button("Отозвать", p, revoke(d.device_pk.clone())));
+            }
+            row.into()
+        })
+        .collect();
+    if rows.is_empty() {
+        return text("одно устройство — при знакомстве")
+            .size(12.0)
+            .color(p.window_sub_fg)
+            .into();
+    }
+    column(rows).spacing(4.0).into()
+}
+
+/// «Мои устройства»: список с отзывом, привязка нового по QR, ключ восстановления.
+fn devices_overlay<'a>(app: &'a App) -> El<'a> {
+    let p = app.palette();
+    let d = app.devices.as_ref().expect("лист открыт");
+    let pair: El<'a> = match &d.pair {
+        None => sheet_button("Привязать новое устройство…", p, Message::DevicesPair),
+        Some(url) => column![
+            sheet_label("Покажите QR своему новому устройству (nodus --pair=<ссылка>): внутри корневой ключ аккаунта", p),
+            row![
+                qr_row(app, p),
+                sheet_button("Копировать ссылку", p, Message::DevicesCopied(url.clone())),
+            ]
+            .spacing(10.0)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(6.0)
+        .into(),
+    };
+    let recovery: El<'a> = match &d.recovery {
+        None => sheet_button("Показать ключ восстановления", p, Message::DevicesRecovery),
+        Some(words) => column![
+            sheet_label("Ключ восстановления — 24 слова: аккаунт с тем же ID на новой машине (nodus --recover=…). Запишите и храните вне устройства.", p),
+            text(words.as_str())
+                .font(theme::MONO)
+                .size(13.0)
+                .color(p.window_fg),
+            sheet_button("Копировать ключ", p, Message::DevicesCopied(words.clone())),
+        ]
+        .spacing(6.0)
+        .into(),
+    };
+    let card = container(
+        column![
+            text("Мои устройства")
+                .font(theme::SEMIBOLD)
+                .size(16.0)
+                .color(p.window_bold_fg),
+            sheet_label(
+                "Все устройства аккаунта получают всё; отозванное теряет ключи",
+                p
+            ),
+            devices_list(
+                p,
+                &d.devices.iter().map(DeviceRow::from).collect::<Vec<_>>(),
+                Message::RevokeOwnDevice,
+            ),
+            space::vertical().height(12.0),
+            pair,
+            match &d.copied {
+                Some(_) => text("Скопировано").size(12.0).color(p.accent),
+                None => text("").size(12.0),
+            },
+            space::vertical().height(12.0),
+            recovery,
+            space::vertical().height(12.0),
+            sheet_button("Закрыть", p, Message::DevicesClose),
+        ]
+        .width(460.0)
+        .spacing(6.0),
+    )
+    .padding(16.0)
+    .style(move |_| theme::surface(p.window_bg, 8.0));
+    let card: El<'a> = container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center(Length::Fill)
+        .align_x(Alignment::Center)
+        .into();
+    Stack::with_children(vec![veil(Message::DevicesClose, true), card]).into()
+}
+
 /// QR нашего приглашения: показать с экрана — собеседник считает камерой.
 fn qr_row<'a>(app: &'a App, p: Palette) -> El<'a> {
     match &app.qr {
@@ -574,7 +733,12 @@ fn settings_overlay<'a>(app: &'a App) -> El<'a> {
                 sheet_button_colored("День", p, active(false), Message::SetTheme(false)),
                 sheet_button_colored("Ночь", p, active(true), Message::SetTheme(true)),
                 space::horizontal(),
-                sheet_button_colored("Русский", p, active_lang(false, app), Message::SetLang(false)),
+                sheet_button_colored(
+                    "Русский",
+                    p,
+                    active_lang(false, app),
+                    Message::SetLang(false)
+                ),
                 sheet_button_colored("English", p, active_lang(true, app), Message::SetLang(true)),
                 sheet_button_colored(
                     if app.dnd {
@@ -667,9 +831,10 @@ fn settings_overlay<'a>(app: &'a App) -> El<'a> {
                 .into(),
             },
             space::vertical().height(12.0),
-            sheet_label(
-                "Устройства: это устройство — одно на профиль. Второе — та же копия профиля на другой машине (nodus --restore=<копия> --passphrase=<пароль>). Отдельные устройства с общим аккаунтом — после v1.",
+            sheet_button(
+                "Мои устройства — привязка нового, ключ восстановления",
                 p,
+                Message::DevicesOpen
             ),
             space::vertical().height(6.0),
             sheet_label("Хранилище — база, вложения и кто их сколько занимает", p),
@@ -1202,11 +1367,12 @@ fn contact_overlay<'a>(app: &'a App) -> El<'a> {
                 .color(p.window_fg),
             confirmed,
             space::vertical().height(6.0),
-            sheet_label("Устройство", p),
-            text(info.device.as_str())
-                .font(theme::MONO)
-                .size(13.0)
-                .color(p.window_fg),
+            sheet_label("Устройства — код безопасности считается по всем", p),
+            devices_list(
+                p,
+                &info.devices.iter().map(DeviceRow::from).collect::<Vec<_>>(),
+                |pk| Message::RevokeDevice(id, pk),
+            ),
             sheet_label("Адрес", p),
             address,
             space::vertical().height(12.0),

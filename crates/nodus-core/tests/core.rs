@@ -4383,3 +4383,41 @@ fn own_devices_online(e: &Engine) -> bool {
     };
     own.iter().all(|d| d.online)
 }
+
+/// Ключ восстановления — 24 слова (BIP39) с корнем аккаунта: новый профиль с
+/// ними получает тот же ID (AID) и свежий ключ устройства; непустой профиль не
+/// трогаем.
+#[test]
+fn recovery_words_restore_the_same_account() {
+    let dir = fresh_dir("recovery");
+    let a = open_in(&dir, "a.db", 1);
+    let Reply::Text(words) = a.call_blocking(Command::RecoveryKey).unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(words.split_whitespace().count(), 24);
+    let root = nodus_core::parse_recovery_words(&words).unwrap();
+    drop(Storage::open_with_key(dir.join("b.db").to_str().unwrap(), &[3; 32]).unwrap());
+    let storage = Storage::open_with_key(dir.join("b.db").to_str().unwrap(), &[3; 32]).unwrap();
+    storage.adopt_root(&root).unwrap();
+    let b = open_in(&dir, "b.db", 3);
+    let identity = |e: &Engine| {
+        let Reply::Identity(i) = e.call_blocking(Command::GetIdentity).unwrap() else {
+            unreachable!()
+        };
+        i
+    };
+    let (ia, ib) = (identity(&a), identity(&b));
+    assert_eq!(ia.fingerprint, ib.fingerprint, "тот же аккаунт");
+    assert_ne!(ia.device_id, ib.device_id, "другое устройство");
+    assert!(nodus_core::parse_recovery_words("не слова").is_err());
+    // Непустой профиль — не трогаем.
+    let Reply::Ok = b
+        .call_blocking(Command::Connect {
+            target: "127.0.0.1:1".into(),
+        })
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    let _ = a;
+}

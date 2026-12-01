@@ -178,6 +178,8 @@ pub enum Command {
     PairInvite,
     /// Устройства нашего аккаунта.
     OwnDevices,
+    /// Ключ восстановления (24 слова): новый аккаунт с тем же корнем.
+    RecoveryKey,
     /// Отозвать своё устройство: лист уходит из всех групп, соединение рвётся.
     RevokeOwnDevice {
         device_pk: Vec<u8>,
@@ -306,6 +308,8 @@ pub enum Reply {
     Identity(crate::identity::IdentityInfo),
     /// Устройства нашего аккаунта (последнее — это устройство).
     Devices(Vec<crate::storage::OwnDevice>),
+    /// Строка для показа (ключ восстановления).
+    Text(String),
     StorageStats(StorageStats),
     Invite(String),
     Contact(ContactInfo),
@@ -978,6 +982,7 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
             )?)
         }
         Command::OwnDevices => Reply::Devices(c.own_devices()),
+        Command::RecoveryKey => Reply::Text(crate::identity::recovery_words(&conn)?),
         Command::RevokeOwnDevice { device_pk } => {
             c.revoke_own_device(&device_pk, emit)?;
             Reply::Ok

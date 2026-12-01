@@ -30,6 +30,7 @@ nodus-protocol = { path = "../nodus-protocol" }
 prost = "0.14.6"
 chacha20poly1305 = "0.10"
 argon2 = "0.5"
+bip39 = { version = "2", default-features = false }
 
 [dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["rt"] }

@@ -208,6 +208,30 @@ pub fn safety_code(me: &[u8], peer: &[u8]) -> String {
     fingerprint(&digest)
 }
 
+/// Ключ восстановления: корневой ключ аккаунта в 24 словах (BIP39, 256 бит) —
+/// новый аккаунт с тем же корнем и тем же AID получается через `adopt_root`.
+pub fn recovery_words(conn: &Connection) -> Result<String, Error> {
+    let root: [u8; 32] = fixed::<32>(
+        &conn
+            .query_row("SELECT root_sk FROM identity", [], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })
+            .map_err(|e| Error::Identity(e.to_string()))?,
+        "корень",
+    )?;
+    let mnemonic =
+        bip39::Mnemonic::from_entropy(&root).map_err(|e| Error::Identity(e.to_string()))?;
+    Ok(mnemonic.to_string())
+}
+
+/// Разобрать ключ восстановления (24 слова): корневой ключ.
+pub fn parse_recovery_words(words: &str) -> Result<[u8; 32], Error> {
+    let mnemonic = bip39::Mnemonic::parse_normalized(words)
+        .map_err(|e| Error::Invalid(format!("ключ восстановления не читается: {e}")))?;
+    let (entropy, len) = mnemonic.to_entropy_array();
+    fixed::<32>(&entropy[..len], "корень")
+}
+
 /// Ссылка привязки нового устройства: корневой ключ аккаунта в hex и адрес
 /// релея, если настроен: `nodus://device#<корень>[@<релей>]`. Показывать только
 /// своему устройству — кто прочитает, тот получит аккаунт.

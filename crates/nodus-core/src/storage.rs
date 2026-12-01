@@ -1425,6 +1425,22 @@ impl Storage {
     pub fn set_setting(&self, key: &str, value: &str) -> Result<(), Error> {
         set_setting(&self.conn, key, value)
     }
+
+    /// Новый профиль становится устройством аккаунта с этим корнем (привязка,
+    /// ключ восстановления). Не пустой профиль не трогаем.
+    pub fn adopt_root(&self, root: &[u8; 32]) -> Result<(), Error> {
+        // «Избранное» и пустые запросы не в счёт: профиль с собеседниками не трогаем.
+        if conversations(&self.conn)?
+            .iter()
+            .any(|c| c.is_secured() || c.kind.is_group())
+        {
+            return Err(Error::Invalid(
+                "в профиле уже есть собеседники: привязка и восстановление — только для нового профиля (--profile=…)"
+                    .into(),
+            ));
+        }
+        crate::identity::Identity::adopt_root(&self.conn, root)
+    }
 }
 
 /// RUSTSEC‑2026‑0459 (CVE‑2026‑119375): SQLite < 3.54 в нашей сборке SQLCipher
