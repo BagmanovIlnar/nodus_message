@@ -75,7 +75,7 @@ cargo deny check && cargo audit          # зависимости; исключ�
 | `docs/THREAT_MODEL.md` | модель угроз: что защищено, от кого, что нет |
 | `docs/USER_GUIDE.md` | руководство пользователя |
 | `docs/RELAY_PRIVACY.md` | что видит и хранит релей (для операторов) |
-| `packaging/` | DMG (macOS), .deb (Linux), `.desktop`, иконка |
+| `packaging/` | DMG‑скрипт (macOS), `.desktop`, иконка; deb/rpm — `cargo deb` / `cargo generate-rpm` |
 
 ## Сборка
 
@@ -86,3 +86,18 @@ cargo deny check && cargo audit          # зависимости; исключ�
 | `crates/nodus-core` | личность, зашифрованная база, MLS-ключи и группы, сетевой движок (команды и события) |
 | `crates/nodus-ui` (бинарник `nodus`) | окно на iced |
 | `tools/spikes/mls-openmls` | спайк: OpenMLS в одной транзакции SQLite (вне workspace) |
+
+## Релизы
+
+`.github/workflows/release.yml`: пуш тега `v*` (или «Run workflow») собирает под три ОС
+и выкладывает в GitHub Release / артефакты:
+
+| ОС | Файлы |
+|---|---|
+| Windows | `nodus-<вер>-windows-x86_64.zip` — `nodus.exe`, `nodus-relay.exe` |
+| Linux | `nodus_<вер>-1_amd64.deb`, `nodus-<вер>-1.x86_64.rpm`, `nodus-<вер>-linux-x86_64.tar.gz` |
+| macOS | `nodus-<вер>.dmg` (Nodus.app), `nodus-<вер>-macos-arm64.zip` |
+
+Вручную: `packaging/build-dmg.sh` (macOS), `cargo deb` и `cd crates/nodus-ui && cargo generate-rpm`
+(Linux, метаданные в `crates/nodus-ui/Cargo.toml`). На Linux нужны `libasound2-dev` и `cmake`
+(libopus из исходников).

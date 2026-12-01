@@ -1,0 +1,99 @@
+# Release: сборка под три ОС и упаковка.
+#   Windows — exe в zip; Linux — deb, rpm, tar.gz; macOS — dmg и zip (Nodus.app).
+# Артефакты — при каждом запуске (и по кнопке «Run workflow»); релиз GitHub — при пуше тега v*.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: echo "version=$(awk -F'"' '/^version/ {print $2; exit}' Cargo.toml)" >> "$GITHUB_OUTPUT"
+
+  package:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    needs: meta
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            arch: arm64
+          - os: ubuntu-latest
+            arch: x86_64
+          - os: windows-latest
+            arch: x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      # Голосовые (M7): cpal/rodio на Linux собираются против заголовков ALSA; libopus — cmake.
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev cmake
+      - run: cargo build --locked --release
+
+      - if: runner.os == 'macOS'
+        name: DMG и zip
+        run: |
+          packaging/build-dmg.sh "$VERSION"
+          ditto -c -k --keepParent target/package/Nodus.app "target/nodus-$VERSION-macos-${{ matrix.arch }}.zip"
+
+      - if: runner.os == 'Linux'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb,cargo-generate-rpm
+      - if: runner.os == 'Linux'
+        name: deb, rpm, tar.gz
+        run: |
+          cargo deb -p nodus-ui --no-build
+          # cargo-generate-rpm 0.21 из корня workspace ищет манифест по неверному пути — запускаем из каталога пакета.
+          (cd crates/nodus-ui && cargo generate-rpm -s 'name="nodus"' \
+             -o "../../target/generate-rpm/nodus-$VERSION-${{ matrix.arch }}.rpm")
+          tar -czf "target/nodus-$VERSION-linux-${{ matrix.arch }}.tar.gz" \
+            -C target/release nodus nodus-relay \
+            -C "$GITHUB_WORKSPACE/packaging" nodus.desktop icon.png
+
+      - if: runner.os == 'Windows'
+        name: zip (exe)
+        run: Compress-Archive -Path target/release/nodus.exe,target/release/nodus-relay.exe -DestinationPath "target/nodus-$VERSION-windows-${{ matrix.arch }}.zip"
+
+      - name: Собрать в dist/
+        shell: bash
+        run: |
+          mkdir dist
+          cp target/nodus-*.zip target/nodus-*.dmg target/nodus-*.tar.gz dist/
+          cp target/debian/*.deb target/generate-rpm/*.rpm dist/ || true
+          ls -la dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nodus-${{ matrix.os }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Релиз GitHub
+    needs: [meta, package]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: nodus-*
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

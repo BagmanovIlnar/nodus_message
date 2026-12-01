@@ -34,3 +34,30 @@ objc2-av-foundation = { version = "0.3", features = ["AVCaptureDevice", "AVCaptu
 objc2-core-media = { version = "0.3", features = ["CMSampleBuffer", "CMBase", "CMTime"] }
 objc2-core-video = { version = "0.3", features = ["CVPixelBuffer", "CVImageBuffer", "CVBuffer", "CVBase"] }
 dispatch2 = "0.3"
+
+# Упаковка Linux (CI release.yml): `cargo deb` и `cargo generate-rpm`; пути — от каталога пакета (crates/nodus-ui).
+[package.metadata.deb]
+name = "nodus"
+maintainer = "Nodus <nodus@example.invalid>"
+copyright = "MIT"
+license-file = ["../../LICENSE", "0"]
+section = "net"
+priority = "optional"
+depends = "libasound2"
+extended-description = "Децентрализованный P2P‑мессенджер со сквозным шифрованием (MLS); в пакете также nodus-relay — релей‑посредник."
+assets = [
+    ["../../target/release/nodus", "usr/bin/", "755"],
+    ["../../target/release/nodus-relay", "usr/bin/", "755"],
+    ["../../packaging/nodus.desktop", "usr/share/applications/", "644"],
+    ["../../packaging/icon.png", "usr/share/icons/hicolor/256x256/apps/nodus.png", "644"],
+]
+
+[package.metadata.generate-rpm]
+release = "1"
+summary = "Децентрализованный P2P‑мессенджер со сквозным шифрованием (MLS)"
+assets = [
+    { source = "../../target/release/nodus", dest = "/usr/bin/nodus", mode = "755" },
+    { source = "../../target/release/nodus-relay", dest = "/usr/bin/nodus-relay", mode = "755" },
+    { source = "../../packaging/nodus.desktop", dest = "/usr/share/applications/nodus.desktop", mode = "644" },
+    { source = "../../packaging/icon.png", dest = "/usr/share/icons/hicolor/256x256/apps/nodus.png", mode = "644" },
+]
