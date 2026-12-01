@@ -4063,3 +4063,130 @@ fn second_device_of_contact_joins_the_existing_dialog() {
         matches!(d, EventData::Presence { online: false, .. })
     });
 }
+
+/// Срез 2: новое устройство знакомого попадает и в общие группы; код
+/// безопасности считается по всем листам (одинаков у обеих сторон, меняется с
+/// составом); отозванное устройство получает об этом предупреждение, его лист
+/// уходит из диалога и групп, остальные устройства работают.
+#[test]
+fn new_device_joins_shared_groups_and_revocation_removes_it() {
+    let dir = fresh_dir("devices2");
+    let a = open_in(&dir, "a.db", 1);
+    let b = open_in(&dir, "b.db", 2);
+    names(&a, &b);
+    let (mut ea, mut eb) = (a.subscribe(), b.subscribe());
+    let _ = (listening(&a), listening(&b));
+    let (url, _) = invite(&a);
+    let Reply::Ok = b
+        .call_blocking(Command::Connect {
+            target: url.clone(),
+        })
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    let conv_b = secured(&mut eb);
+    let conv_a = secured(&mut ea);
+    a.call_blocking(Command::CreateGroup {
+        name: "Пятница".into(),
+        members: vec![conv_a.id],
+    })
+    .unwrap();
+    let (ga, _gb) = (
+        group_chat(&mut ea, "Пятница"),
+        group_chat(&mut eb, "Пятница"),
+    );
+    let code_before = contact(&a, conv_a.id).safety_code;
+    assert_eq!(
+        code_before,
+        contact(&b, conv_b.id).safety_code,
+        "код одинаков"
+    );
+
+    // Боб №2 — тот же корень.
+    let root: [u8; 32] = raw(&dir.join("b.db"), &[2; 32])
+        .query_row("SELECT root_sk FROM identity", [], |r| r.get(0))
+        .unwrap();
+    drop(Storage::open_with_key(dir.join("b2.db").to_str().unwrap(), &[3; 32]).unwrap());
+    Identity::adopt_root(&raw(&dir.join("b2.db"), &[3; 32]), &root).unwrap();
+    let b2 = open_in(&dir, "b2.db", 3);
+    let (mut ea2, mut eb2) = (a.subscribe(), b2.subscribe());
+    let Reply::Ok = b2.call_blocking(Command::Connect { target: url }).unwrap() else {
+        unreachable!()
+    };
+    let conv_b2 = secured(&mut eb2);
+    let g2 = group_chat(&mut eb2, "Пятница");
+    assert_eq!(g2.group_id, ga.group_id, "Боб №2 в общей группе");
+    let code_after = contact(&a, conv_a.id).safety_code;
+    assert_ne!(code_after, code_before, "код меняется с составом");
+    assert_eq!(code_after, contact(&b2, conv_b2.id).safety_code);
+    assert_eq!(contact(&a, conv_a.id).devices.len(), 2);
+
+    // Алиса отзывает Боба №2: тот узнаёт, №1 остаётся, у Алисы — «отозвано».
+    // Устройства — по порядку знакомства: последнее — Боб №2.
+    let mut devices = contact(&a, conv_a.id).devices;
+    let pk2 = devices.pop().unwrap().device_pk;
+    assert_eq!(devices.len(), 1);
+    assert!(contact(&a, conv_a.id).devices.iter().all(|d| d.online));
+
+    // Боб №1 отзывает своё второе устройство: Алиса видит это по коммиту и
+    // говорит отозванному (тот коммит уже не прочтёт), соединение с ним рвётся.
+    let Reply::Ok = b
+        .call_blocking(Command::RevokeDevice {
+            conversation_id: conv_b.id,
+            device_pk: pk2.clone(),
+        })
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    wait_until(
+        &mut ea2,
+        |d| matches!(d, EventData::Notice(n) if n.contains("отозвано устройство")),
+    );
+    // Повторный отзыв Алисой — исключать уже некого, но «отозвано» на месте.
+    let Reply::Ok = a
+        .call_blocking(Command::RevokeDevice {
+            conversation_id: conv_a.id,
+            device_pk: pk2.clone(),
+        })
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    let gone = wait_until(
+        &mut eb2,
+        |d| matches!(d, EventData::Notice(n) if n.contains("удалено из диалога")),
+    );
+    let _ = gone;
+    // Боб №1 видит коммит (состав его диалога с Алисой не менялся — тихо).
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!contact(&b, conv_b.id).devices.iter().any(|d| d.revoked));
+    let info = contact(&a, conv_a.id);
+    assert!(info.devices.iter().any(|d| d.device_pk == pk2 && d.revoked));
+    let revoked: i64 = raw(&dir.join("a.db"), &[1; 32])
+        .query_row(
+            "SELECT revoked FROM peer_devices WHERE device_pk = ?1",
+            [&pk2],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(revoked, 1);
+    assert!(contact(&a, conv_a.id).online, "Боб №1 на связи");
+    send(&a, conv_a.id, "Боб №1, ты здесь?");
+    assert!(matches!(
+        wait_until(
+            &mut eb,
+            |d| matches!(d, EventData::MessageAdded(m) if m.text == "Боб №1, ты здесь?")
+        ),
+        EventData::MessageAdded(_)
+    ));
+    send(&a, ga.id, "и в группе");
+    assert!(matches!(
+        wait_until(
+            &mut eb,
+            |d| matches!(d, EventData::MessageAdded(m) if m.text == "и в группе")
+        ),
+        EventData::MessageAdded(_)
+    ));
+}

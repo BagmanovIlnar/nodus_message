@@ -1596,9 +1596,29 @@ pub fn note_device(
     credential: &nodus_protocol::nodus::protocol::v1::DeviceCredential,
     now: i64,
 ) -> rusqlite::Result<Option<usize>> {
+    note_device_row(
+        conn,
+        conversation_id,
+        &credential.aid,
+        &credential.device_id,
+        &credential.device_pk,
+        now,
+    )
+}
+
+/// То же по ключу устройства (id устройства = его ключ): когда видим только
+/// лист группы, без креденшела.
+pub fn note_device_row(
+    conn: &rusqlite::Connection,
+    conversation_id: i64,
+    aid: &[u8],
+    device_id: &[u8],
+    device_pk: &[u8],
+    now: i64,
+) -> rusqlite::Result<Option<usize>> {
     let known: usize = conn.query_row(
         "SELECT count(*) FROM peer_devices WHERE conversation_id = ?1 AND device_id = ?2",
-        rusqlite::params![conversation_id, credential.device_id],
+        rusqlite::params![conversation_id, device_id],
         |r| r.get(0),
     )?;
     conn.execute(
@@ -1606,13 +1626,7 @@ pub fn note_device(
          VALUES (?1, ?2, ?3, ?4, ?5, ?5)
          ON CONFLICT (conversation_id, device_id)
          DO UPDATE SET last_seen = excluded.last_seen, device_pk = excluded.device_pk",
-        rusqlite::params![
-            conversation_id,
-            credential.aid,
-            credential.device_id,
-            credential.device_pk,
-            now
-        ],
+        rusqlite::params![conversation_id, aid, device_id, device_pk, now],
     )?;
     if known > 0 {
         return Ok(None);
@@ -1623,6 +1637,58 @@ pub fn note_device(
         |r| r.get(0),
     )?;
     Ok(Some(total))
+}
+
+/// Устройство контакта, как мы его знаем.
+#[derive(Debug, Clone)]
+pub struct PeerDevice {
+    pub device_pk: Vec<u8>,
+    pub revoked: bool,
+}
+
+pub fn peer_devices(
+    conn: &rusqlite::Connection,
+    conversation_id: i64,
+) -> Result<Vec<PeerDevice>, Error> {
+    let mut st = conn.prepare(
+        "SELECT device_pk, revoked FROM peer_devices
+         WHERE conversation_id = ?1 ORDER BY first_seen",
+    )?;
+    let rows = st.query_map([conversation_id], |r| {
+        Ok(PeerDevice {
+            device_pk: r.get(0)?,
+            revoked: r.get::<_, i64>(1)? != 0,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Ключ устройства уже виделся в этом чате.
+pub fn device_pk_known(
+    conn: &rusqlite::Connection,
+    conversation_id: i64,
+    device_pk: &[u8],
+) -> rusqlite::Result<bool> {
+    let n: usize = conn.query_row(
+        "SELECT count(*) FROM peer_devices WHERE conversation_id = ?1 AND device_pk = ?2",
+        rusqlite::params![conversation_id, device_pk],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+/// Устройство отозвано (исключено из групп).
+pub fn revoke_device(
+    conn: &rusqlite::Connection,
+    conversation_id: i64,
+    device_pk: &[u8],
+    now: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE peer_devices SET revoked = 1, last_seen = ?3 WHERE conversation_id = ?1 AND device_pk = ?2",
+        rusqlite::params![conversation_id, device_pk, now],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

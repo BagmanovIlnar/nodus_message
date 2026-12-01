@@ -250,9 +250,20 @@ pub struct ContactInfo {
     /// Одинаков у обоих собеседников.
     pub safety_code: String,
     pub device: String,
+    /// Устройства собеседника, как мы их знаем (отозванные — тоже).
+    pub devices: Vec<DeviceInfo>,
     pub address: Option<String>,
     pub trust: Trust,
     pub blocked: bool,
+}
+
+/// Устройство собеседника в «Информации о контакте».
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub short_id: String,
+    pub device_pk: Vec<u8>,
+    pub revoked: bool,
+    pub online: bool,
 }
 
 /// Откуда известны ключи собеседника (baseline §3).

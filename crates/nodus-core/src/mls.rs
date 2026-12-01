@@ -463,6 +463,65 @@ impl Mls {
         commit.tls_serialize_detached().map_err(mls_err)
     }
 
+    /// Устройства всех листов группы: `(AID, ключ устройства)` — лист подписан им.
+    #[expect(clippy::type_complexity, reason = "пара байтовых векторов")]
+    pub(crate) fn leaf_devices(&mut self, id: &GroupId) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error> {
+        let Self {
+            groups, provider, ..
+        } = self;
+        Ok(group_mut(groups, provider, id)?
+            .members()
+            .map(|m| {
+                (
+                    aid_of(&m.credential).unwrap_or_default(),
+                    m.signature_key.clone(),
+                )
+            })
+            .collect())
+    }
+
+    /// Исключить из группы устройство с этим ключом (отзыв): коммит остальным.
+    pub(crate) fn remove_device(
+        &mut self,
+        id: &GroupId,
+        device_pk: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        let Self {
+            groups,
+            provider,
+            keys,
+            ..
+        } = self;
+        let group = group_mut(groups, provider, id)?;
+        let target = group
+            .members()
+            .find(|m| m.signature_key == device_pk)
+            .map(|m| m.index)
+            .ok_or_else(|| Error::NotFound("устройство".into()))?;
+        let (commit, _, _) = group
+            .remove_members(provider, keys, &[target])
+            .map_err(mls_err)?;
+        group.merge_pending_commit(provider).map_err(mls_err)?;
+        commit.tls_serialize_detached().map_err(mls_err)
+    }
+
+    /// Код безопасности диалога по всем листам: одинаков на каждом устройстве
+    /// обеих сторон; меняется, когда у кого-то появляется или уходит устройство.
+    pub(crate) fn safety_code(&mut self, id: &GroupId) -> Result<String, Error> {
+        let mut leaves = self.leaf_devices(id)?;
+        leaves.sort();
+        leaves.dedup();
+        let mut h = sha2::Sha256::new();
+        use sha2::Digest as _;
+        h.update(b"NODUS-SAFETY-CODE-v2\0");
+        for (aid, pk) in &leaves {
+            h.update(aid);
+            h.update(pk);
+        }
+        let digest: [u8; 32] = h.finalize().into();
+        Ok(crate::identity::fingerprint(&digest))
+    }
+
     /// Обновить свой ключ листа (коммит с path) — «key update».
     #[cfg(test)]
     pub(crate) fn self_update(&mut self, id: &GroupId) -> Result<Vec<u8>, Error> {
@@ -553,9 +612,8 @@ impl Mls {
         let Self {
             groups, provider, ..
         } = self;
-        let processed = group_mut(groups, provider, &id)?
-            .process_message(provider, message)
-            .map_err(mls_err)?;
+        let g = group_mut(groups, provider, &id)?;
+        let processed = g.process_message(provider, message).map_err(mls_err)?;
         let from = aid_of(processed.credential())?;
         // Применённый коммит: состав группы изменился — его доносят опоздавшим.
         let mut applied = false;
