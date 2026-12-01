@@ -429,6 +429,13 @@ fn command(conv: i64, core: bool, c: &Change) -> Option<Command> {
     })
 }
 
+/// Лист «Мои устройства»: список своих устройств и QR привязки.
+#[derive(Clone, Debug, Default)]
+pub struct DevicesSheet {
+    pub devices: Vec<nodus_core::OwnDevice>,
+    pub pair: Option<String>,
+}
+
 pub struct App {
     pub night: bool,
     /// Английский интерфейс (`ui.lang = en`); словарь — `i18n`.
@@ -481,6 +488,8 @@ pub struct App {
     pub settings: Option<Settings>,
     /// Открытая «Информация о контакте».
     pub contact: Option<nodus_core::ContactInfo>,
+    /// «Мои устройства» (привязка, отзыв).
+    pub devices: Option<DevicesSheet>,
     pub chat_menu: Option<Menu>,
     /// Наш адрес «localhost:порт».
     pub my_address: String,
@@ -691,6 +700,7 @@ impl App {
             global: Vec::new(),
             highlight: None,
             contact: None,
+            devices: None,
             qr: None,
             forward: None,
             viewer: None,
@@ -1672,11 +1682,23 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                     let _ = std::io::Write::flush(&mut std::io::stdout());
                 }
                 app.qr = iced::widget::qr_code::Data::new(url.as_bytes()).ok();
-                app.invite = Some(url);
+                if url.starts_with("nodus://device#") {
+                    // Привязка устройства — в лист «Мои устройства».
+                    if let Some(d) = app.devices.as_mut() {
+                        d.pair = Some(url);
+                    }
+                } else {
+                    app.invite = Some(url);
+                }
             }
             // Состав группы приходит отдельным сообщением (GroupMembers).
             Reply::Members(_) => {}
             Reply::Contact(info) => app.contact = Some(info),
+            Reply::Devices(devices) => {
+                if let Some(d) = app.devices.as_mut() {
+                    d.devices = devices;
+                }
+            }
             Reply::Conversation(c) => {
                 let refresh = app.contact.is_some();
                 let _ = app.upsert_conversation(&c);

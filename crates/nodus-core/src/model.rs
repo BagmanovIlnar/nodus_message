@@ -184,6 +184,9 @@ pub enum ConversationKind {
     Saved,
     Dm,
     Group,
+    /// «Группа аккаунта»: только наши устройства; переносит служебное (пароль
+    /// копии базы) и в списке чатов не показывается.
+    Account,
 }
 
 impl ConversationKind {
@@ -192,6 +195,7 @@ impl ConversationKind {
             0 => Self::Saved,
             1 => Self::Dm,
             2 => Self::Group,
+            3 => Self::Account,
             _ => return None,
         })
     }

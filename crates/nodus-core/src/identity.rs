@@ -208,6 +208,39 @@ pub fn safety_code(me: &[u8], peer: &[u8]) -> String {
     fingerprint(&digest)
 }
 
+/// Ссылка привязки нового устройства: корневой ключ аккаунта в hex и адрес
+/// релея, если настроен: `nodus://device#<корень>[@<релей>]`. Показывать только
+/// своему устройству — кто прочитает, тот получит аккаунт.
+pub fn device_link(conn: &Connection, name: &str, relay: Option<&str>) -> Result<String, Error> {
+    let _ = name;
+    let root: Vec<u8> = conn
+        .query_row("SELECT root_sk FROM identity", [], |r| r.get(0))
+        .map_err(|e| Error::Identity(e.to_string()))?;
+    let hex: String = root.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(match relay {
+        Some(r) => format!("nodus://device#{hex}@{r}"),
+        None => format!("nodus://device#{hex}"),
+    })
+}
+
+/// Разобрать ссылку привязки: `(корневой ключ, релей)`.
+pub fn parse_device_link(s: &str) -> Result<([u8; 32], Option<String>), Error> {
+    let rest = s
+        .strip_prefix("nodus://device#")
+        .ok_or_else(|| Error::Invalid("это не ссылка привязки устройства".into()))?;
+    let (hex, relay) = match rest.split_once('@') {
+        Some((h, r)) => (h, Some(r.to_string())),
+        None => (rest, None),
+    };
+    let mut root = Vec::with_capacity(32);
+    for i in (0..hex.len()).step_by(2) {
+        let b = u8::from_str_radix(hex.get(i..i + 2).unwrap_or_default(), 16)
+            .map_err(|_| Error::Invalid("корень в ссылке не читается".into()))?;
+        root.push(b);
+    }
+    Ok((fixed::<32>(&root, "корень")?, relay))
+}
+
 /// Ссылка приглашения от нашего имени: корневой ключ, креденшел устройства и
 /// подсказки адресов. Действует, пока не сменится ключ устройства.
 pub fn invite_link(conn: &Connection, name: &str, addresses: &[String]) -> Result<String, Error> {

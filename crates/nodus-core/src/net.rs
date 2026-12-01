@@ -30,6 +30,10 @@ impl Stream for TcpStream {
 /// кадрирования — 2 МиБ.
 const MAX_FRAME: usize = 1024 * 1024;
 
+/// Собеседник диалога для нового устройства: `(AID, корень, id устройства при
+/// знакомстве, адрес)`.
+pub(crate) type PeerId = (Vec<u8>, Vec<u8>, Vec<u8>, Option<String>);
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum Frame {
     /// Кто подключился: подписанный ключом устройства protobuf `Hello`
@@ -124,6 +128,30 @@ pub(crate) enum Frame {
         welcome: Vec<u8>,
         members: Vec<(Vec<u8>, String)>,
         credential: Vec<u8>,
+    },
+    /// Новое устройство аккаунта или знакомого добавлено в группу `kind`
+    /// (0 — диалог, 1 — группа, 2 — «группа аккаунта», только свои устройства):
+    /// Welcome, чат `conv`, как его знает добавивший (id у него — novosое
+    /// устройство перенесёт базу и узнает те же id), название; для диалога —
+    /// кем собеседник `(AID, корень, id устройства, адрес)` и ключи его
+    /// устройств; для группы — состав и администраторы; `credential` — лист
+    /// добавившего.
+    SyncWelcome {
+        conv: i64,
+        kind: u8,
+        title: String,
+        welcome: Vec<u8>,
+        peer: Option<PeerId>,
+        devices: Vec<Vec<u8>>,
+        members: Vec<(Vec<u8>, String)>,
+        admins: Vec<Vec<u8>>,
+        credential: Vec<u8>,
+    },
+    /// Кусок зашифрованной копии базы для нового устройства аккаунта
+    /// (`last` — последний); пароль к ней уже ушёл внутри MLS (`App::SyncKey`).
+    SyncBackup {
+        data: Vec<u8>,
+        last: bool,
     },
 }
 

@@ -13,11 +13,11 @@ use std::path::PathBuf;
 
 use crate::mls::{App, Mls};
 use crate::model::{
-    Attachment, CallState, ContactInfo, Conversation, DeviceInfo, FileKind, FileState, Member,
-    Message, OutboxState, StorageStats, Trust,
+    Attachment, CallState, ContactInfo, Conversation, ConversationKind, DeviceInfo, FileKind,
+    FileState, Member, Message, OutboxState, StorageStats, Trust,
 };
 use crate::net::Stream;
-use crate::net::{self, Frame};
+use crate::net::{self, Frame, PeerId};
 use crate::now_ms;
 use crate::storage::{self, SearchHit, Storage, insert_outgoing};
 use crate::testing::Knobs;
@@ -173,6 +173,15 @@ pub enum Command {
     ClearAttachments,
     /// Ссылка приглашения `nodus://invite#…` от нашего имени.
     GetInvite,
+    /// Привязать новое устройство: ссылка `nodus://device#…` с корневым ключом
+    /// (показывать только своему новому устройству — QR).
+    PairInvite,
+    /// Устройства нашего аккаунта.
+    OwnDevices,
+    /// Отозвать своё устройство: лист уходит из всех групп, соединение рвётся.
+    RevokeOwnDevice {
+        device_pk: Vec<u8>,
+    },
     /// «Информация о контакте»: ID, код безопасности, устройства, доверие.
     Contact {
         conversation_id: i64,
@@ -295,6 +304,8 @@ pub enum Reply {
     Conversation(Conversation),
     Listening(String),
     Identity(crate::identity::IdentityInfo),
+    /// Устройства нашего аккаунта (последнее — это устройство).
+    Devices(Vec<crate::storage::OwnDevice>),
     StorageStats(StorageStats),
     Invite(String),
     Contact(ContactInfo),
@@ -607,6 +618,10 @@ fn run(
         pending_group: None,
         deferred_adds: Vec::new(),
         device_adds: Vec::new(),
+        sync_pending: Vec::new(),
+        sync_chunks: Vec::new(),
+        sync_pass: None,
+        materialized: None,
         seen: HashSet::new(),
         seen_order: Default::default(),
         relay_addr: None,
@@ -954,6 +969,19 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
             Reply::Invite(crate::identity::invite_link(&conn, &c.name(), &addresses)?)
         }
         Command::Contact { conversation_id } => Reply::Contact(c.contact(conversation_id)?),
+        Command::PairInvite => {
+            let relay = c.relay_addr.clone();
+            Reply::Invite(crate::identity::device_link(
+                &conn,
+                &c.name(),
+                relay.as_deref(),
+            )?)
+        }
+        Command::OwnDevices => Reply::Devices(c.own_devices()),
+        Command::RevokeOwnDevice { device_pk } => {
+            c.revoke_own_device(&device_pk, emit)?;
+            Reply::Ok
+        }
         Command::RevokeDevice {
             conversation_id,
             device_pk,
@@ -1273,6 +1301,17 @@ struct HelloPeer {
 
 /// Рукопожатие baseline §6 в разгаре: наше подписанное приветствие, чужое
 /// (у звонившего его пока нет) и его неподписанные подсказки.
+/// Чат, в который новое устройство вошло по `SyncWelcome`, ждёт строки в базе.
+struct SyncPending {
+    group: GroupId,
+    kind: u8,
+    title: String,
+    peer: Option<PeerId>,
+    devices: Vec<Vec<u8>>,
+    members: Vec<(Vec<u8>, String)>,
+    admins: Vec<Vec<u8>>,
+}
+
 #[derive(Clone)]
 struct Pending {
     mine: Hello,
@@ -1313,6 +1352,14 @@ struct Core {
     /// Новое устройство знакомого ждёт свой KeyPackage, чтобы войти в общую
     /// группу: `(его соединение, чат группы)`; спрашиваем по одному за раз.
     device_adds: Vec<(u64, i64)>,
+    /// Новое устройство аккаунта: вошло в группы по Welcome, но строк чатов ещё
+    /// нет — они придут с копией базы; без копии создадим сами.
+    sync_pending: Vec<SyncPending>,
+    /// Куски копии базы от другого устройства и пароль к ней (`App::SyncKey`).
+    sync_chunks: Vec<u8>,
+    sync_pass: Option<String>,
+    /// Чат, созданный при разборе кадра (событие — после, без лишних заимствований).
+    materialized: Option<Conversation>,
     /// Шифротексты групп, уже разобранные: копии, пришедшие пересылкой по другим
     /// путям, отбрасываются до расшифровки (OpenMLS не прощает повтора).
     seen: HashSet<[u8; 32]>,
@@ -2534,7 +2581,14 @@ impl Core {
         device: Vec<u8>,
         emit: &mut impl FnMut(EventData),
     ) {
-        if !self.relay_current(generation) || aid == self.mls.aid {
+        if !self.relay_current(generation) {
+            return;
+        }
+        if aid == self.mls.aid {
+            // Своё другое устройство: канал к нему, дальше — рукопожатие и привязка.
+            if device != self.mls.device().device_pk {
+                let _ = self.relay_open(&aid, Some(&device));
+            }
             return;
         }
         if let Some(r) = self.relay.as_mut() {
@@ -2814,7 +2868,8 @@ impl Core {
             trace("сообщение из неизвестной группы");
             return Ok(());
         };
-        let group_chat = conv.kind.is_group();
+        // «Группа аккаунта» — тоже группа: отправник обязан быть участником.
+        let group_chat = conv.kind.is_group() || conv.kind == ConversationKind::Account;
         let sender_aid = group_chat.then_some(from.as_slice());
         if group_chat {
             // Каждый участник пересылает остальным: копии по другим путям
@@ -3043,6 +3098,10 @@ impl Core {
                 self.send(conn_id, Frame::Mls(pong))?;
                 self.verified(conn_id, &conv, emit)?;
             }
+            App::SyncKey(pass) => {
+                self.sync_pass = Some(pass);
+                self.sync_chunks.clear();
+            }
             App::Pong { n } => {
                 if conn_id == 0 {
                     return Ok(());
@@ -3125,6 +3184,15 @@ impl Core {
             Frame::GroupKeyPackageAsk => ("frame:GroupKeyPackageAsk", String::new()),
             Frame::GroupKeyPackage { .. } => ("frame:GroupKeyPackage", String::new()),
             Frame::GroupWelcome { name, .. } => ("frame:GroupWelcome", format!(" («{name}»)")),
+            Frame::SyncWelcome { title, .. } => ("frame:SyncWelcome", format!(" («{title}»)")),
+            Frame::SyncBackup { data, last } => (
+                "frame:SyncBackup",
+                format!(
+                    " ({} Б{})",
+                    data.len(),
+                    if *last { ", последний" } else { "" }
+                ),
+            ),
         };
         trace(format!(
             "соединение {conn_id}: кадр {}{fresh}",
@@ -3231,6 +3299,19 @@ impl Core {
                     credential,
                 });
                 trace(format!("соединение {conn_id}: рукопожатие завершено"));
+                // Позвонили своему устройству: мы — новое, просим добавить наш лист.
+                if theirs.aid == self.mls.aid {
+                    let call_back = self.conns[&conn_id].call_back.clone();
+                    self.send_key_package(
+                        conn_id,
+                        self.mls.aid.clone(),
+                        storage::clean_name(&self.name()),
+                        self.mls.root().to_vec(),
+                        self.mls.device().clone(),
+                        call_back,
+                        false,
+                    )?;
+                }
             }
             Frame::KeyPackage {
                 aid,
@@ -3244,6 +3325,9 @@ impl Core {
                 // Звонившему AID и ключи собеседника говорит сам этот кадр.
                 let credential = self.check_peer(&aid, &root, &credential)?;
                 self.set_device(conn_id, &credential.device_pk);
+                if aid == self.mls.aid {
+                    return self.add_sibling(conn_id, name, kp, credential, emit);
+                }
                 // Новое устройство знакомого (другой device_id, тот же корень):
                 // лист — в существующую группу диалога, а не новый диалог.
                 if let Some(old) = storage::conversation_by_aid(&self.conn, &aid)?
@@ -3400,7 +3484,7 @@ impl Core {
             Frame::Mls(wire) => return self.frame_mls(wire, conn_id, emit),
             // Проверенное соединение: свежий KeyPackage для состава группы.
             Frame::GroupKeyPackageAsk => {
-                if self.conv_of(conn_id)?.is_some() {
+                if self.conv_of(conn_id)?.is_some() || self.conns[&conn_id].verified {
                     let (kp, credential) = (self.mls.key_package()?, self.mls.credential_bytes());
                     self.send(conn_id, Frame::GroupKeyPackage { kp, credential })?;
                 }
@@ -3414,6 +3498,13 @@ impl Core {
                         trace(format!("устройство не добавлено в группу: {e}"));
                     }
                     self.run_device_adds(emit);
+                    // Своё устройство вошло везде — отдаём копию базы.
+                    if !self.device_adds.iter().any(|(c, _)| *c == conn_id)
+                        && self.conns[&conn_id].peer.as_deref() == Some(self.mls.aid.as_slice())
+                        && let Err(e) = self.send_backup(conn_id, emit)
+                    {
+                        emit(EventData::Failed(format!("Копия не отправлена: {e}")));
+                    }
                     return Ok(());
                 }
                 let Some(aid) = self.conv_of(conn_id)?.and_then(|c| c.peer_aid) else {
@@ -3517,24 +3608,73 @@ impl Core {
                     return Ok(());
                 };
                 // В группе — участник, в диалоге — сам собеседник (отзыв устройства).
-                let from_member = if conv.kind.is_group() {
-                    sender.as_ref().is_some_and(|s| {
+                let from_member = match conv.kind {
+                    ConversationKind::Group => sender.as_ref().is_some_and(|s| {
                         storage::members(&self.conn, conv.id)
                             .map(|m| m.iter().any(|(a, _)| a == s))
                             .unwrap_or(false)
-                    })
-                } else {
-                    sender.as_ref() == conv.peer_aid.as_ref()
+                    }),
+                    // Из «группы аккаунта» — только своё устройство.
+                    ConversationKind::Account => sender.as_ref() == Some(&self.mls.aid),
+                    // Из диалога — собеседник или своё другое устройство.
+                    _ => {
+                        sender.as_ref() == conv.peer_aid.as_ref()
+                            || sender.as_ref() == Some(&self.mls.aid)
+                    }
                 };
                 if !from_member {
                     return Err(Error::Net("исключение не от участника группы".into()));
                 }
                 self.mls.forget(&GroupId::from_slice(&group))?;
-                emit(EventData::Notice(if conv.kind.is_group() {
-                    format!("Вас исключили из группы «{}»", conv.title)
-                } else {
-                    format!("Это устройство удалено из диалога с «{}»", conv.title)
+                emit(EventData::Notice(match conv.kind {
+                    ConversationKind::Group => format!("Вас исключили из группы «{}»", conv.title),
+                    ConversationKind::Account => {
+                        "Это устройство отозвано: аккаунт больше не синхронизируется с ним"
+                            .to_string()
+                    }
+                    _ => format!("Это устройство удалено из диалога с «{}»", conv.title),
                 }));
+            }
+            Frame::SyncWelcome {
+                kind,
+                title,
+                welcome: welcome_wire,
+                peer,
+                devices,
+                members,
+                admins,
+                credential,
+                ..
+            } => self.sync_welcome(
+                conn_id,
+                kind,
+                &title,
+                &welcome_wire,
+                peer,
+                devices,
+                members,
+                admins,
+                &credential,
+                emit,
+            )?,
+            Frame::SyncBackup { data, last } => {
+                self.sync_chunks.extend(data);
+                if last {
+                    let pass = self
+                        .sync_pass
+                        .take()
+                        .ok_or_else(|| Error::Net("копия без пароля".into()))?;
+                    let r = self.apply_backup(&pass);
+                    self.sync_chunks.clear();
+                    r?;
+                    self.hit("sync:restored");
+                    emit(EventData::Notice(
+                        "Данные перенесены с другого устройства".into(),
+                    ));
+                    for c in storage::conversations(&self.conn)? {
+                        emit(EventData::ConversationUpdated(c));
+                    }
+                }
             }
             Frame::Media { call, seq, data } => {
                 if let Some(peer) = self.conns[&conn_id].peer.clone() {
@@ -3992,37 +4132,444 @@ impl Core {
             .device
             .clone()
             .ok_or_else(|| Error::Net("ключ устройства неизвестен".into()))?;
-        let dm = self
-            .conv_of(conn_id)?
-            .ok_or_else(|| Error::Net("диалог с устройством неизвестен".into()))?;
-        let root = dm
-            .peer_root
-            .clone()
-            .ok_or_else(|| Error::Net("корневой ключ собеседника неизвестен".into()))?;
-        let peer = dm
-            .peer_aid
-            .clone()
-            .ok_or_else(|| Error::Net("корневой ключ собеседника неизвестен".into()))?;
-        let credential = self.check_peer(&peer, &root, credential)?;
+        // Кому принадлежит устройство: знакомому (ключи из его диалога) или нам.
+        let owner = match self.conv_of(conn_id)? {
+            Some(dm) => (dm.peer_aid.clone(), dm.peer_root.clone()),
+            None => (Some(self.mls.aid.clone()), Some(self.mls.root().to_vec())),
+        };
+        let (owner, owner_root) = (
+            owner
+                .0
+                .ok_or_else(|| Error::Net("собеседник неизвестен".into()))?,
+            owner
+                .1
+                .ok_or_else(|| Error::Net("корневой ключ собеседника неизвестен".into()))?,
+        );
+        let credential = self.check_peer(&owner, &owner_root, credential)?;
         if credential.device_pk != device {
             return Err(Error::Net("KeyPackage другого устройства".into()));
         }
         let gid = GroupId::from_slice(g.group_id.as_deref().unwrap_or_default());
         let (commit, welcome) = self.mls.add(&gid, &[(kp.to_vec(), credential)])?;
-        let members = storage::members(&self.conn, g.id)?;
+        let group = g.kind.is_group();
+        let peer_info = (!group).then(|| {
+            (
+                g.peer_aid.clone().unwrap_or_default(),
+                g.peer_root.clone().unwrap_or_default(),
+                g.peer_device.clone().unwrap_or_default(),
+                g.address.clone(),
+            )
+        });
+        let devices = if group {
+            Vec::new()
+        } else {
+            self.mls
+                .leaf_devices(&gid)?
+                .into_iter()
+                .filter(|(a, _)| g.peer_aid.as_ref() == Some(a))
+                .map(|(_, pk)| pk)
+                .collect()
+        };
         self.send(
             conn_id,
-            Frame::GroupWelcome {
-                group: gid.as_slice().to_vec(),
-                name: g.title.clone(),
+            Frame::SyncWelcome {
+                conv: g.id,
+                kind: u8::from(group),
+                title: g.title.clone(),
                 welcome,
-                members,
+                peer: peer_info,
+                devices,
+                members: if group {
+                    storage::members(&self.conn, g.id)?
+                } else {
+                    Vec::new()
+                },
+                admins: if group {
+                    storage::admins(&self.conn, g.id)?
+                } else {
+                    Vec::new()
+                },
                 credential: self.mls.credential_bytes(),
             },
         )?;
         storage::add_commit(&self.conn, g.id, &commit)?;
         self.own_group(&gid, &g);
-        self.forward(&g, &commit, Some(conn_id), emit);
+        if group {
+            self.forward(&g, &commit, Some(conn_id), emit);
+        } else if let Some(contact) = g.peer_aid.as_deref() {
+            // Устройствам собеседника диалога — новый лист (наш или его устройства).
+            for c in self.conns_of(contact) {
+                if self.send(c, Frame::Mls(commit.clone())).is_err() {
+                    self.closed(c, emit);
+                }
+            }
+        }
+        // Остальным своим устройствам — тоже (fan_out их пропускает: AID наш).
+        for c in self.conns_of(&self.mls.aid) {
+            if c != conn_id && self.send(c, Frame::Mls(commit.clone())).is_err() {
+                self.closed(c, emit);
+            }
+        }
+        Ok(())
+    }
+
+    /// KeyPackage от другого устройства нашего аккаунта (привязка по QR): оно
+    /// входит в «группу аккаунта», затем — в каждый наш чат; когда всё разошлось
+    /// (`GroupKeyPackage`), ему уходит копия базы. Пустое устройство само
+    /// ничего не раздаёт.
+    fn add_sibling(
+        &mut self,
+        conn_id: u64,
+        name: String,
+        kp: Vec<u8>,
+        credential: DeviceCredential,
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<()> {
+        // Новое (пустое) устройство само ничего не раздаёт: у него нет чатов с группами.
+        if !storage::conversations(&self.conn)?
+            .iter()
+            .any(|c| c.is_secured())
+        {
+            return Ok(());
+        }
+        let (me, my_name) = (self.mls.aid.clone(), self.name());
+        let (account, welcome) = match storage::account_conversation(&self.conn)? {
+            Some(a) => {
+                let gid = GroupId::from_slice(a.group_id.as_deref().unwrap_or_default());
+                let (commit, welcome) = self.mls.add(&gid, &[(kp, credential.clone())])?;
+                self.own_group(&gid, &a);
+                for c in self.conns_of(&me) {
+                    if c != conn_id && self.send(c, Frame::Mls(commit.clone())).is_err() {
+                        self.closed(c, emit);
+                    }
+                }
+                (a, welcome)
+            }
+            None => {
+                let (gid, _, welcome) = self.mls.create_group(&kp, &credential)?;
+                (
+                    storage::create_account(
+                        &self.conn,
+                        "Мои устройства",
+                        gid.as_slice(),
+                        (&me, &my_name),
+                    )?,
+                    welcome,
+                )
+            }
+        };
+        let gid = GroupId::from_slice(account.group_id.as_deref().unwrap_or_default());
+        self.own_group(&gid, &account);
+        self.bind(conn_id, &account);
+        let first = storage::note_own_device(&self.conn, &credential.device_pk, self.now())?;
+        self.send(
+            conn_id,
+            Frame::SyncWelcome {
+                conv: account.id,
+                kind: 2,
+                title: account.title.clone(),
+                welcome,
+                peer: None,
+                devices: Vec::new(),
+                members: Vec::new(),
+                admins: Vec::new(),
+                credential: self.mls.credential_bytes(),
+            },
+        )?;
+        self.challenge(conn_id, &account)?;
+        if first {
+            emit(EventData::Notice(format!(
+                "Привязано новое устройство ({name})"
+            )));
+        }
+        for c in storage::conversations(&self.conn)?
+            .into_iter()
+            .filter(|c| c.is_secured())
+        {
+            self.device_adds.push((conn_id, c.id));
+        }
+
+        self.run_device_adds(emit);
+        Ok(())
+    }
+
+    /// Копия базы новому устройству: пароль — внутри MLS (группа аккаунта),
+    /// сама копия (`NODUS-BACKUP3`, без вложений) — кусками по соединению.
+    fn send_backup(&mut self, conn_id: u64, emit: &mut impl FnMut(EventData)) -> Result<()> {
+        let key = self
+            .db_key
+            .ok_or_else(|| Error::Invalid("ключ базы неизвестен".into()))?;
+        let db_path = self
+            .conn
+            .path()
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| Error::Invalid("база в памяти — копии нет".into()))?;
+        self.conn
+            .pragma_update(None, "wal_checkpoint", "TRUNCATE")
+            .map_err(|e| Error::Invalid(format!("контрольная точка: {e}")))?;
+        let db_bytes = std::fs::read(&db_path).map_err(|e| Error::Invalid(e.to_string()))?;
+        let mut raw = [0u8; 16];
+        getrandom::fill(&mut raw).map_err(|e| Error::Invalid(e.to_string()))?;
+        let pass: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        let blob = crate::backup::export(&key, &db_bytes, &[], &pass).map_err(Error::Invalid)?;
+        let account = storage::account_conversation(&self.conn)?
+            .ok_or_else(|| Error::Invalid("группа аккаунта отсутствует".into()))?;
+        let gid = GroupId::from_slice(account.group_id.as_deref().unwrap_or_default());
+        let wire = self.mls.encrypt(&gid, &App::SyncKey(pass))?;
+        self.send(conn_id, Frame::Mls(wire))?;
+        let chunks: Vec<&[u8]> = blob.chunks(1024 * 1024).collect();
+        let n = chunks.len();
+        for (i, data) in chunks.into_iter().enumerate() {
+            self.send(
+                conn_id,
+                Frame::SyncBackup {
+                    data: data.to_vec(),
+                    last: i + 1 == n,
+                },
+            )?;
+        }
+        self.hit("sync:sent");
+        emit(EventData::Notice(
+            "Копия данных отправлена на новое устройство".into(),
+        ));
+        Ok(())
+    }
+
+    /// Нас добавили в группу как новое устройство: Welcome проверяем ключом
+    /// аккаунта (или знакомого), группу принимаем; строку чата ждём из копии
+    /// базы (иначе создадим после неё). «Группа аккаунта» — сразу.
+    #[allow(clippy::too_many_arguments)]
+    fn sync_welcome(
+        &mut self,
+        conn_id: u64,
+        kind: u8,
+        title: &str,
+        welcome_wire: &[u8],
+        peer: Option<PeerId>,
+        devices: Vec<Vec<u8>>,
+        members: Vec<(Vec<u8>, String)>,
+        admins: Vec<Vec<u8>>,
+        credential: &[u8],
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<()> {
+        self.materialized = None;
+        let me = self.mls.aid.clone();
+        // Чей лист позвавшего сверяем: знакомого — из его диалога (привязанного
+        // к соединению или из приветствия), своё устройство — нашим корнем.
+        let dm = self
+            .conv_of(conn_id)?
+            .filter(|c| c.peer_aid.as_ref() != Some(&me));
+        let (aid, root) = match dm.map(|c| (c.peer_aid, c.peer_root)).or_else(|| {
+            self.conns
+                .get(&conn_id)
+                .and_then(|c| c.hello.as_ref())
+                .map(|h| (Some(h.aid.clone()), Some(h.root.clone())))
+        }) {
+            Some((Some(a), Some(r))) => (a, r),
+            _ => (me.clone(), self.mls.root().to_vec()),
+        };
+        let credential = self.check_peer(&aid, &root, credential)?;
+        let incoming = MlsMessageIn::tls_deserialize(&mut &welcome_wire[..])
+            .map_err(|e| Error::Net(format!("чужой Welcome: {e}")))?;
+        let MlsMessageBodyIn::Welcome(welcome) = incoming.extract() else {
+            return Err(Error::Net("ожидался Welcome".into()));
+        };
+        let group = self.mls.join(&welcome, &credential)?;
+        if kind == 2 {
+            let account = match storage::account_conversation(&self.conn)? {
+                Some(a) => a,
+                None => storage::create_account(
+                    &self.conn,
+                    &storage::clean_name(title),
+                    group.as_slice(),
+                    (&me, &self.name()),
+                )?,
+            };
+            self.own_group(&group, &account);
+            self.bind(conn_id, &account);
+            return Ok(());
+        }
+        let pending = SyncPending {
+            group,
+            kind,
+            title: storage::clean_name(title),
+            peer,
+            devices,
+            members,
+            admins,
+        };
+        // Нас добавил знакомый (его новое устройство в общую группу): строку чата
+        // создаём сразу; своё устройство — ждём копию базы с теми же id.
+        if aid != me {
+            self.materialized = self.materialize(pending)?;
+        } else {
+            self.sync_pending.push(pending);
+        }
+        if let Some(c) = self.materialized.take() {
+            emit(EventData::ConversationUpdated(c));
+        }
+        Ok(())
+    }
+
+    /// Строка чата по данным Welcome (диалог или группа).
+    fn materialize(&mut self, p: SyncPending) -> Result<Option<Conversation>> {
+        let me = self.mls.aid.clone();
+        let conv = if p.kind == 1 {
+            let mut members = p.members;
+            members.push((me, self.name()));
+            let conv = storage::create_group(
+                &self.conn,
+                &p.title,
+                p.group.as_slice(),
+                &members,
+                self.now(),
+            )?;
+            storage::set_admins(&self.conn, conv.id, &p.admins)?;
+            conv
+        } else if let Some((aid, root, device, address)) = p.peer {
+            let conv = storage::upsert_conversation(
+                &self.conn,
+                &p.title,
+                &aid,
+                &root,
+                &device,
+                p.group.as_slice(),
+                address.as_deref(),
+                true,
+            )?;
+            for pk in &p.devices {
+                storage::note_device_row(&self.conn, conv.id, &aid, pk, pk, self.now())?;
+            }
+            conv
+        } else {
+            return Ok(None);
+        };
+        self.own_group(&p.group, &conv);
+        Ok(Some(conv))
+    }
+
+    /// Копия базы от своего устройства пришла целиком: свернуть в базу, чаты
+    /// без строки создать по данным Welcome.
+    fn apply_backup(&mut self, pass: &str) -> Result<()> {
+        let (key, db, _) =
+            crate::backup::restore(&self.sync_chunks, pass).map_err(Error::Invalid)?;
+        let mut raw = [0u8; 8];
+        getrandom::fill(&mut raw).map_err(|e| Error::Invalid(e.to_string()))?;
+        let tmp = std::env::temp_dir().join(format!("nodus-sync-{}.db", u64::from_le_bytes(raw)));
+        std::fs::write(&tmp, &db).map_err(|e| Error::Invalid(e.to_string()))?;
+        let src = Storage::open_with_key(tmp.to_str().unwrap_or_default(), &key)?;
+        self.conn.execute_batch("DELETE FROM messages_fts")?;
+        storage::sync_from(&self.conn, &src)?;
+        drop(src);
+        let _ = std::fs::remove_file(&tmp);
+        let pending = std::mem::take(&mut self.sync_pending);
+        for p in pending {
+            match storage::conversation_by_group(&self.conn, p.group.as_slice())? {
+                None => {
+                    self.materialize(p)?;
+                }
+                // Чат перенесён, а устройств собеседника в базе нет — из Welcome.
+                Some(conv) if p.kind == 0 => {
+                    if let Some((aid, ..)) = &p.peer {
+                        for pk in &p.devices {
+                            storage::note_device_row(&self.conn, conv.id, aid, pk, pk, self.now())?;
+                        }
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        let convs = storage::conversations(&self.conn)?;
+        for c in &convs {
+            if let Some(g) = c.group_id.as_deref() {
+                self.own_group(&GroupId::from_slice(g), c);
+            }
+        }
+        Ok(())
+    }
+
+    /// Свои устройства: это и привязанные, с признаком «в сети».
+    fn own_devices(&self) -> Vec<storage::OwnDevice> {
+        let me = self.mls.aid.clone();
+        let out: Vec<storage::OwnDevice> = storage::own_devices(&self.conn, &me)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| storage::OwnDevice {
+                online: d.me
+                    || self
+                        .conns_of(&me)
+                        .iter()
+                        .any(|c| self.conns[c].device.as_deref() == Some(d.device_pk.as_slice())),
+                ..d
+            })
+            .collect();
+        out
+    }
+
+    /// Отозвать своё устройство: его лист уходит из всех групп (коммит
+    /// остальным: контактам и своим), ему — `GroupRemoved`, соединение рвётся.
+    fn revoke_own_device(
+        &mut self,
+        device_pk: &[u8],
+        emit: &mut impl FnMut(EventData),
+    ) -> Result<()> {
+        if device_pk == self.mls.device().device_pk {
+            return Err(Error::Invalid("это устройство — текущее".into()));
+        }
+        let (me, mut revoked_conn) = (self.mls.aid.clone(), None);
+        for c in storage::conversations(&self.conn)?
+            .into_iter()
+            .chain(storage::account_conversation(&self.conn)?)
+            .filter(|c| c.is_secured())
+        {
+            let group = GroupId::from_slice(c.group_id.as_deref().unwrap_or_default());
+            if !self
+                .mls
+                .leaf_devices(&group)?
+                .iter()
+                .any(|(_, pk)| pk == device_pk)
+            {
+                continue;
+            }
+            let commit = self.mls.remove_device(&group, device_pk)?;
+            if c.kind.is_group() {
+                storage::add_commit(&self.conn, c.id, &commit)?;
+                self.sync_members(&c, &group)?;
+            }
+            self.own_group(&group, &c);
+            if c.kind.is_group() {
+                self.forward(&c, &commit, None, emit);
+            } else if let Some(peer) = c.peer_aid.as_deref() {
+                for conn in self.conns_of(peer) {
+                    if self.send(conn, Frame::Mls(commit.clone())).is_err() {
+                        self.closed(conn, emit);
+                    }
+                }
+            }
+            for conn in self.conns_of(&me) {
+                if self.conns[&conn].device.as_deref() == Some(device_pk) {
+                    // Исключённый коммит не прочтёт — говорим сами (из каждой группы).
+                    let _ = self.send(
+                        conn,
+                        Frame::GroupRemoved {
+                            group: group.as_slice().to_vec(),
+                        },
+                    );
+                    revoked_conn = Some(conn);
+                } else if self.send(conn, Frame::Mls(commit.clone())).is_err() {
+                    self.closed(conn, emit);
+                }
+            }
+        }
+        // Соединение — после всех извещений.
+        if let Some(conn) = revoked_conn {
+            self.closed(conn, emit);
+        }
+        storage::revoke_own_device(&self.conn, device_pk)?;
+        emit(EventData::Notice(format!(
+            "Устройство {} отозвано",
+            crate::identity::short_id(device_pk)
+        )));
         Ok(())
     }
 
@@ -4038,10 +4585,12 @@ impl Core {
     ) -> Result<()> {
         let conv = storage::conversation(&self.conn, conversation_id)?
             .ok_or_else(|| Error::NotFound(format!("чат {conversation_id}")))?;
-        let peer = conv
-            .peer_aid
-            .clone()
-            .ok_or_else(|| Error::Invalid("это не личный чат".into()))?;
+        let (peer, mut revoked_conn) = (
+            conv.peer_aid
+                .clone()
+                .ok_or_else(|| Error::Invalid("это не личный чат".into()))?,
+            None,
+        );
         // Уже отозвано его же аккаунтом (видели коммит) — ничего не исключаем.
         // ponytail: одновременный отзыв с двух сторон раскалывает группу MLS (у
         // OpenMLS нет отката эпохи); окно закрыто флагом «отозвано», при
@@ -4073,18 +4622,21 @@ impl Core {
             self.own_group(&group, &c);
             for conn in self.conns_of(&peer) {
                 if self.conns[&conn].device.as_deref() == Some(device_pk) {
-                    // Исключённый коммит не прочтёт — говорим сами и рвём.
+                    // Исключённый коммит не прочтёт — говорим сами (из каждой группы).
                     let _ = self.send(
                         conn,
                         Frame::GroupRemoved {
                             group: group.as_slice().to_vec(),
                         },
                     );
-                    self.closed(conn, emit);
+                    revoked_conn = Some(conn);
                 } else if self.send(conn, Frame::Mls(commit.clone())).is_err() {
                     self.closed(conn, emit);
                 }
             }
+        }
+        if let Some(conn) = revoked_conn {
+            self.closed(conn, emit);
         }
         storage::revoke_device(&self.conn, conversation_id, device_pk, self.now())?;
         emit(EventData::Notice(format!(
@@ -4362,17 +4914,17 @@ impl Core {
         let conn = self.conns.get_mut(&conn_id).expect("соединение есть");
         let first = !conn.verified;
         conn.verified = true;
-        if first {
+        if first && let Some(peer) = conv.peer_aid.clone() {
             self.online(conv, true, emit);
             self.flush(conv, emit)?;
             // Звонок, который ждал соединения, — теперь звонит.
-            self.call_dialing(&conv.peer_aid.clone().expect("личный чат"), emit)?;
+            self.call_dialing(&peer, emit)?;
             // Ждал добавления в группу — добавляем.
-            self.run_deferred_adds(Some(&conv.peer_aid.clone().expect("личный чат")), emit);
+            self.run_deferred_adds(Some(&peer), emit);
             // Дочитать вложения, оборванные прошлым соединением.
             self.pull_files(conv, conn_id, None)?;
             // Общие группы: коммиты и недоставленное — опоздавшему.
-            self.flush_shared_groups(&conv.peer_aid.clone().expect("личный чат"), conn_id, emit)?;
+            self.flush_shared_groups(&peer, conn_id, emit)?;
         }
         Ok(())
     }
@@ -4384,7 +4936,11 @@ impl Core {
             conv,
         );
         if let Some(conn) = self.conns.get_mut(&conn_id) {
-            conn.peer = conv.peer_aid.clone();
+            // Для «группы аккаунта» собеседник — сам аккаунт: свои устройства.
+            conn.peer = conv
+                .peer_aid
+                .clone()
+                .or_else(|| (conv.kind == ConversationKind::Account).then(|| self.mls.aid.clone()));
             conn.hello = None;
         }
     }
@@ -5427,6 +5983,12 @@ impl Core {
         read: bool,
         emit: &mut impl FnMut(EventData),
     ) -> Result<()> {
+        // Квитанция для сообщения, которого у нас нет (оно с другого нашего
+        // устройства, id там свои) — мимо: ponytail: живой синхронизации id между
+        // устройствами нет, база переносится снимком на момент привязки.
+        if storage::message(&self.conn, id)?.is_none() {
+            return Ok(());
+        }
         let (delivered, read_by, total) = storage::add_receipt(&self.conn, id, from, read)?;
         let state = if total > 0 && read_by >= total {
             Some(OutboxState::Read)

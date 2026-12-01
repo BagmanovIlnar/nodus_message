@@ -160,17 +160,6 @@ impl Storage {
 
 // --- чтение ---------------------------------------------------------
 
-pub fn conversations(conn: &Connection) -> Result<Vec<Conversation>, Error> {
-    let mut stmt = conn.prepare_cached(&format!(
-        "{CONVERSATION_COLUMNS}
-         ORDER BY c.pinned DESC,
-                  (SELECT MAX(id) FROM messages WHERE conversation_id = c.id) DESC,
-                  c.id"
-    ))?;
-    let rows = stmt.query_map([], row_conversation)?;
-    rows.map(|r| r.map_err(Error::from)).collect()
-}
-
 pub fn conversation(conn: &Connection, id: i64) -> Result<Option<Conversation>, Error> {
     conn.query_row(
         &format!("{CONVERSATION_COLUMNS} WHERE c.id = ?1"),
@@ -1194,6 +1183,174 @@ pub fn set_draft(
 
 const CONVERSATION_COLUMNS: &str = "SELECT c.id, c.kind, c.title, c.muted, c.pinned, c.pinned_message_id, c.read_up_to, c.draft, c.created_at, c.peer_aid, c.group_id, c.address, c.peer_root, c.peer_device, c.trust, c.blocked, c.accepted
              FROM conversations c";
+
+/// Список чатов — без «группы аккаунта».
+pub fn conversations(conn: &Connection) -> Result<Vec<Conversation>, Error> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "{CONVERSATION_COLUMNS}
+         WHERE c.kind != ?1
+         ORDER BY c.pinned DESC,
+                  (SELECT MAX(id) FROM messages WHERE conversation_id = c.id) DESC,
+                  c.id"
+    ))?;
+    let rows = stmt.query_map([ConversationKind::Account as i64], row_conversation)?;
+    rows.map(|r| r.map_err(Error::from)).collect()
+}
+
+impl Storage {
+    /// Перенести данные из базы другого устройства того же аккаунта.
+    pub fn sync_from(&self, src: &Storage) -> Result<(), Error> {
+        sync_conn(&self.conn, &src.conn)
+    }
+}
+
+/// «Группа аккаунта» (единственная), если уже есть.
+pub fn account_conversation(conn: &Connection) -> Result<Option<Conversation>, Error> {
+    conversation_where(conn, "c.kind = ?1", ConversationKind::Account as i64)
+}
+
+/// Создать «группу аккаунта»: только мы; остальные устройства войдут позже.
+pub fn create_account(
+    conn: &Connection,
+    title: &str,
+    group_id: &[u8],
+    me: (&[u8], &str),
+) -> Result<Conversation, Error> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO conversations (kind, title, group_id, accepted, created_at)
+         VALUES (?1, ?2, ?3, 1, 0)",
+        params![ConversationKind::Account as i64, title, group_id],
+    )?;
+    let id = tx.last_insert_rowid();
+    set_members(&tx, id, &[(me.0.to_vec(), me.1.to_string())])?;
+    let conv = conversation_where(&tx, "c.id = ?1", id)?
+        .ok_or_else(|| Error::NotFound(format!("чат {id}")))?;
+    tx.commit()?;
+    Ok(conv)
+}
+
+/// Перенести данные из базы другого устройства того же аккаунта (та же схема):
+/// чаты, сообщения, реакции, квитанции, состав групп, настройки. Свои ключи,
+/// устройства, MLS-состояние и очередь — не трогаем. Id чатов и сообщений
+/// совпадают, поэтому ссылки внутри данных остаются верными.
+pub fn sync_from(dst: &Connection, src: &Storage) -> Result<(), Error> {
+    sync_conn(dst, &src.conn)
+}
+
+fn sync_conn(dst: &Connection, src: &Connection) -> Result<(), Error> {
+    // Наша строка чата (создана по Welcome) с той же группой уступает перенесённой —
+    // у той id, на которые ссылаются сообщения.
+    let groups: Vec<Vec<u8>> = {
+        let mut st =
+            src.prepare("SELECT group_id FROM conversations WHERE group_id IS NOT NULL")?;
+        let rows = st.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    let tx = dst.unchecked_transaction()?;
+    for g in &groups {
+        dst.execute("DELETE FROM conversations WHERE group_id = ?1", [g])?;
+    }
+    for t in [
+        "conversations",
+        "messages",
+        "reactions",
+        "receipts",
+        "members",
+        "settings",
+    ] {
+        let cols: Vec<String> = {
+            let mut st = src.prepare(&format!("PRAGMA table_info({t})"))?;
+            let rows = st.query_map([], |r| r.get::<_, String>(1))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let names = cols
+            .iter()
+            .map(|c| format!("\"{c}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let marks = vec!["?"; cols.len()].join(", ");
+        let mut select = src.prepare(&format!("SELECT {names} FROM {t}"))?;
+        let n = select.column_count();
+        let rows = select.query_map([], |r| {
+            (0..n)
+                .map(|i| r.get::<_, rusqlite::types::Value>(i))
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        let count = dst.query_row(
+            &format!("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = '{t}'"),
+            [],
+            |r| r.get::<_, i64>(0),
+        )?;
+        if count == 0 {
+            continue;
+        }
+        for row in rows {
+            let row = row?;
+            let params: Vec<&dyn rusqlite::ToSql> =
+                row.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+            dst.execute(
+                &format!("INSERT OR REPLACE INTO {t} ({names}) VALUES ({marks})"),
+                params.as_slice(),
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Устройство нашего аккаунта, увиденное в группах (ключ устройства).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnDevice {
+    pub device_pk: Vec<u8>,
+    pub revoked: bool,
+    pub me: bool,
+    /// Соединение с ним живо.
+    pub online: bool,
+}
+
+pub fn own_devices(conn: &Connection, me: &[u8]) -> Result<Vec<OwnDevice>, Error> {
+    let mut st = conn.prepare("SELECT device_pk, revoked FROM own_devices ORDER BY first_seen")?;
+    let rows = st.query_map([], |r| {
+        Ok(OwnDevice {
+            device_pk: r.get(0)?,
+            revoked: r.get::<_, i64>(1)? != 0,
+            me: false,
+            online: false,
+        })
+    })?;
+    let mut out = rows.collect::<Result<Vec<_>, _>>()?;
+    out.push(OwnDevice {
+        device_pk: me.to_vec(),
+        revoked: false,
+        me: true,
+        online: true,
+    });
+    Ok(out)
+}
+
+/// Своё устройство увидено: запомнить или обновить «видели»; `true` — впервые.
+pub fn note_own_device(conn: &Connection, device_pk: &[u8], now: i64) -> rusqlite::Result<bool> {
+    let known: usize = conn.query_row(
+        "SELECT count(*) FROM own_devices WHERE device_pk = ?1",
+        [device_pk],
+        |r| r.get(0),
+    )?;
+    conn.execute(
+        "INSERT INTO own_devices (device_pk, first_seen, last_seen, revoked) VALUES (?1, ?2, ?2, 0)
+         ON CONFLICT (device_pk) DO UPDATE SET last_seen = excluded.last_seen",
+        params![device_pk, now],
+    )?;
+    Ok(known == 0)
+}
+
+pub fn revoke_own_device(conn: &Connection, device_pk: &[u8]) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE own_devices SET revoked = 1 WHERE device_pk = ?1",
+        [device_pk],
+    )?;
+    Ok(())
+}
 
 // --- те же операции через [`Storage`] (тесты, CLI) ---------------------------
 
