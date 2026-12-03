@@ -697,6 +697,63 @@ fn acquainted(
     (a, b, ea, eb, ca, cb)
 }
 
+/// Конфликт «правка против удаления» (два устройства автора правят и удаляют
+/// одновременно): на получателе удаление побеждает при любом порядке — правка,
+/// пришедшая после удаления, не воскрешает строку и не даёт события.
+#[test]
+fn edit_after_delete_does_not_resurrect() {
+    let (a, b, _ea, mut eb, conv_a, conv_b) = acquainted("nodus-core-test-edit-after-delete");
+    let m = send(&a, conv_a.id, "было");
+    let EventData::MessageAdded(got) =
+        wait_until(&mut eb, |d| matches!(d, EventData::MessageAdded(_)))
+    else {
+        unreachable!()
+    };
+    // Строка на Бобе уже удалена (первым успело удаление с другого устройства).
+    Storage::open_with_key(
+        std::env::temp_dir()
+            .join("nodus-core-test-edit-after-delete")
+            .join("b.db")
+            .to_str()
+            .unwrap(),
+        &[2; 32],
+    )
+    .unwrap()
+    .delete(got.id)
+    .unwrap();
+    let Reply::Message(edited) = a
+        .call_blocking(Command::EditMessage {
+            id: m.id,
+            text: "стало".into(),
+        })
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(edited.text, "стало");
+    a.call_blocking(Command::DeleteMessage { id: m.id })
+        .unwrap();
+    // Маркер после них: дошёл — значит, правка и удаление обработаны раньше.
+    send(&a, conv_a.id, "маркер");
+    let mut seen = Vec::new();
+    loop {
+        let ev = next(&mut eb);
+        if matches!(&ev.data, EventData::MessageAdded(m) if m.text == "маркер") {
+            break;
+        }
+        seen.push(ev.data);
+    }
+    assert!(
+        seen.iter().all(|d| !matches!(
+            d,
+            EventData::MessageUpdated(_) | EventData::MessageDeleted { .. }
+        )),
+        "правка или удаление воскресли удалённое: {seen:?}"
+    );
+    let texts: Vec<String> = history(&b, conv_b.id).into_iter().map(|m| m.text).collect();
+    assert_eq!(texts, ["маркер"]);
+}
+
 /// Правка и удаление своего сообщения доходят до собеседника по MLS; меню
 /// списка чатов (закрепить, без звука, удалить) и сведения о себе — команды движка.
 #[test]
@@ -2646,7 +2703,8 @@ fn direct_probe_replaces_relay_channel() {
             }
         )
     });
-    a.knobs().probe_every(300);
+    // Пробник — без ожидания 10 минут: Боб объявился через релея, и адрес снова
+    // можно пробовать (окно `probe_every` не трогаем — оно обычное, 10 минут).
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while a.knobs().direct_handshakes() <= direct_before {
         assert!(

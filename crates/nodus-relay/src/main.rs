@@ -26,13 +26,20 @@ fn main() {
             std::process::exit(1);
         }
     };
-    // Сертификат: из каталога спула, иначе новый на каждый запуск.
+    // Сертификат: из каталога спула, без него — из ~/.nodus-relay; иначе каждый
+    // запуск — новый отпечаток и переподтверждение на всех клиентах.
+    let files = spool_dir
+        .as_ref()
+        .cloned()
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|h| std::path::PathBuf::from(h).join(".nodus-relay"))
+        })
+        .map(|d| (d.join("relay.der"), d.join("relay-key.der")));
     let identity = if no_tls {
         None
     } else {
-        let files = spool_dir
-            .as_ref()
-            .map(|d| (d.join("relay.der"), d.join("relay-key.der")));
         let id = match &files {
             Some((c, k)) if c.is_file() && k.is_file() => {
                 match (std::fs::read(c), std::fs::read(k)) {
@@ -44,6 +51,9 @@ fn main() {
         }
         .unwrap_or_else(|| {
             let id = Identity::generate().expect("сертификат релея");
+            if let Some(dir) = files.as_ref().and_then(|(c, _)| c.parent()) {
+                let _ = std::fs::create_dir_all(dir);
+            }
             if let Some((c, k)) = &files
                 && (std::fs::write(c, id.to_bytes().0).is_err()
                     || std::fs::write(k, id.to_bytes().1).is_err())
@@ -70,6 +80,9 @@ fn main() {
             "nodus-relay: спул на диске {}",
             dir.join("spool.bin").display()
         );
+    }
+    if let Some((c, _)) = &files {
+        println!("nodus-relay: сертификат {}", c.display());
     }
     if let Some(id) = &identity {
         println!(

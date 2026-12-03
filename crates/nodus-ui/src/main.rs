@@ -503,6 +503,8 @@ pub struct App {
     pub global: Vec<SearchHit>,
     /// Сообщение, к которому перешли из поиска.
     pub highlight: Option<i64>,
+    /// Переход к сообщению, которого нет на подгруженной странице: дочитываем и скроллим.
+    pub jump_to: Option<i64>,
     pub dialog: Option<Dialog>,
     /// QR нашего приглашения для окна «Новый чат».
     pub qr: Option<iced::widget::qr_code::Data>,
@@ -744,6 +746,7 @@ impl App {
             }),
             global: Vec::new(),
             highlight: None,
+            jump_to: None,
             contact: None,
             devices: None,
             pair_request: None,
@@ -1244,7 +1247,7 @@ fn select(app: &mut App, i: usize) -> Task<Message> {
     ];
     if chat.core {
         if !chat.loaded {
-            tasks.push(load(&app.engine, chat.id));
+            tasks.push(load(&app.engine, chat.id, None));
         }
         tasks.push(call(
             &app.engine,
@@ -1256,11 +1259,11 @@ fn select(app: &mut App, i: usize) -> Task<Message> {
     Task::batch(tasks)
 }
 
-/// Страница сообщений чата из базы.
-fn load(engine: &Engine, conversation_id: i64) -> Task<Message> {
+/// Страница сообщений чата из базы (последние 100 или 100 до `before`).
+fn load(engine: &Engine, conversation_id: i64, before: Option<i64>) -> Task<Message> {
     Task::future(engine.call(Command::LoadMessages {
         conversation_id,
-        before: None,
+        before,
         limit: 100,
     }))
     .map(move |result| Message::Loaded {
@@ -1277,8 +1280,19 @@ fn load(engine: &Engine, conversation_id: i64) -> Task<Message> {
 /// Переход к найденному: открыть чат, показать сообщение (его самого, если
 /// соседи ещё не подгружены) и подсветить.
 /// Сообщение этого чата — на виду (цитата ответа, ссылка на сообщение).
+/// Старше подгруженной страницы — дочитываем 100 сообщений до него.
 fn jump_to_message(app: &mut App, id: i64) -> Task<Message> {
     app.highlight = Some(id);
+    let chat = &app.chats[app.selected];
+    if chat.messages.iter().any(|m| m.id == id) {
+        return snap_to_message(id);
+    }
+    let conversation_id = chat.id;
+    app.jump_to = Some(id);
+    load(&app.engine, conversation_id, Some(id + 1))
+}
+
+fn snap_to_message(id: i64) -> Task<Message> {
     iced::widget::operation::snap_to(
         Id::from(format!("msg-{id}")),
         iced::widget::scrollable::RelativeOffset {
@@ -2616,7 +2630,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::StorageCleared(conv) => {
             return Task::batch([
                 call(&app.engine, Command::StorageStats),
-                load(&app.engine, conv),
+                load(&app.engine, conv, None),
             ]);
         }
         Message::BackupDone(result) => {
@@ -2699,6 +2713,11 @@ fn loaded(app: &mut App, conversation_id: i64, ms: Vec<CoreMessage>) -> Task<Mes
     let Some(i) = app.chat_index(conversation_id) else {
         return Task::none();
     };
+    // Дождались сообщения, к которому шли: скроллим к нему, а не вниз.
+    let jump = app
+        .jump_to
+        .take()
+        .filter(|id| ms.iter().any(|m| m.id == *id));
     let chat = &mut app.chats[i];
     let last = ms.last().map_or(0, |m| m.id);
     let mut later: Vec<CoreMessage> = chat
@@ -2720,7 +2739,11 @@ fn loaded(app: &mut App, conversation_id: i64, ms: Vec<CoreMessage>) -> Task<Mes
     if i == app.selected {
         app.at_bottom = true;
         let mut tasks = thumbs;
-        tasks.push(iced::widget::operation::snap_to_end(MESSAGES.clone()));
+        if let Some(id) = jump {
+            tasks.push(snap_to_message(id));
+        } else {
+            tasks.push(iced::widget::operation::snap_to_end(MESSAGES.clone()));
+        }
         return Task::batch(tasks);
     }
     Task::batch(thumbs)
@@ -3320,6 +3343,26 @@ mod tests {
         let mut app = App::new(&demo_args(), engine.clone());
         let _ = update(&mut app, Message::Core(Ok(Reply::Messages(ms.clone()))));
         (engine, app, ms)
+    }
+
+    /// Переход к сообщению вне подгруженной страницы: дочитываем до него и
+    /// скроллим к нему (флаг снят), сообщение на странице — без дочитывания.
+    #[test]
+    fn jump_to_message_outside_page_loads_around_it() {
+        let (_engine, mut app, ms) = saved_app();
+        app.chats[app.selected]
+            .messages
+            .retain(|m| m.id != ms[0].id);
+        let _ = update(&mut app, Message::JumpToMessage(ms[0].id));
+        assert_eq!(
+            (app.jump_to, app.highlight),
+            (Some(ms[0].id), Some(ms[0].id))
+        );
+        let _ = update(&mut app, Message::Core(Ok(Reply::Messages(ms.clone()))));
+        assert_eq!(app.jump_to, None);
+        assert_eq!(app.chats[app.selected].messages.len(), 3);
+        let _ = update(&mut app, Message::JumpToMessage(ms[1].id));
+        assert_eq!(app.jump_to, None);
     }
 
     /// «Скрепка» в «Избранном»: файл уходит в ядро, приходит карточкой с

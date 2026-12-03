@@ -16,9 +16,10 @@ pub enum OutboxState {
     Read,
     RetryWait,
     Expired,
-    Cancelled,
     /// Лежит у релея, адресат заберёт, когда появится (ADR‑029, спул).
-    StoredAtRelay,
+    /// № 9 в базе: 8 был `Cancelled` (отменённая отправка) — состояние убрано,
+    /// «отменить» — это удалить черновик/очередь, строка исчезает целиком.
+    StoredAtRelay = 9,
 }
 
 impl OutboxState {
@@ -32,7 +33,6 @@ impl OutboxState {
             5 => Self::Read,
             6 => Self::RetryWait,
             7 => Self::Expired,
-            8 => Self::Cancelled,
             9 => Self::StoredAtRelay,
             _ => return None,
         })
@@ -62,7 +62,7 @@ impl From<OutboxState> for MsgState {
             OutboxState::StoredAtRelay => Self::Stored,
             OutboxState::AckedByRecipient => Self::Delivered,
             OutboxState::Read => Self::Read,
-            OutboxState::Expired | OutboxState::Cancelled => Self::Failed,
+            OutboxState::Expired => Self::Failed,
         }
     }
 }

@@ -31,7 +31,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -681,6 +681,7 @@ fn run(
         rejoin_waiting: HashSet::new(),
         dialing: HashSet::new(),
         probed: HashMap::new(),
+        local_ip: None,
     };
     // Привязка по ссылке (`--pair`): просим доступ, как только релей готов.
     if let Ok(settings) = storage::read_settings(&core.conn)
@@ -1585,6 +1586,8 @@ struct Core {
     /// пробовали напрямую (`PROBE_EVERY`).
     dialing: HashSet<String>,
     probed: HashMap<String, Instant>,
+    /// Адрес маршрута по умолчанию при прошлой проверке (`None` — маршрута нет).
+    local_ip: Option<Option<IpAddr>>,
 }
 
 /// Привязка этого (нового) устройства: AID старого, его одноразовый ключ из
@@ -2851,6 +2854,10 @@ impl Core {
             }
             return;
         }
+        let fresh = self.relay.as_ref().is_none_or(|r| !r.online.contains(&aid));
+        if fresh {
+            self.unprobe(&aid);
+        }
         if let Some(r) = self.relay.as_mut() {
             r.online.insert(aid.clone());
             let devices = r.online_devices.entry(aid.clone()).or_default();
@@ -3085,6 +3092,39 @@ impl Core {
     /// Direct P2P когда можно (ADR‑033): собеседник онлайн у релея или говорит
     /// с нами только через релей, а прямой адрес известен — раз в `PROBE_EVERY`
     /// звоним напрямую; удачный пробник заменяет канал релея.
+    /// Собеседник объявился через релея — разрешаем прямой пробник сразу,
+    /// не ждём, пока истечёт 10 минут с прошлой неудачи.
+    fn unprobe(&mut self, aid: &[u8]) {
+        let Ok(convs) = storage::conversations(&self.conn) else {
+            return;
+        };
+        for c in convs {
+            if c.peer_aid.as_deref() == Some(aid)
+                && let Some(address) = c.address.as_deref()
+            {
+                self.probed.remove(address);
+            }
+        }
+    }
+
+    /// Локальный адрес маршрута по умолчанию: `connect` у UDP ничего не шлёт,
+    /// только выбирает маршрут в ядре.
+    fn default_route_ip() -> Option<IpAddr> {
+        let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        s.connect("1.1.1.1:53").ok()?;
+        s.local_addr().ok().map(|a| a.ip())
+    }
+
+    /// Смена сети (Wi‑Fi → мобильная): адрес маршрута изменился — все сокеты
+    /// мертвы, рвём сразу, а не ждём 90 с keepalive.
+    /// ponytail: два равных маршрута будут дёргать каждые тик — тогда дебаунс.
+    fn network_changed(&mut self) -> bool {
+        let ip = Self::default_route_ip();
+        let changed = self.local_ip.is_some_and(|prev| prev != ip);
+        self.local_ip = Some(ip);
+        changed
+    }
+
     fn probe_direct(&mut self, emit: &mut impl FnMut(EventData)) -> Result<()> {
         let every = self.knobs.probe_every_dur();
         let mut targets: Vec<String> = Vec::new();
@@ -6596,6 +6636,15 @@ impl Core {
     /// Наступил срок повтора: по живому соединению — ещё раз новым шифротекстом
     /// (квитанция могла потеряться), после MAX_ATTEMPTS — «не отправлено».
     fn retry_due(&mut self, emit: &mut impl FnMut(EventData)) -> Result<()> {
+        if self.network_changed() {
+            trace("сеть изменилась: переподключаемся");
+            let ids: Vec<u64> = self.conns.keys().copied().collect();
+            for id in ids {
+                self.closed(id, emit);
+            }
+            self.drop_relay();
+            self.relay_retry = Some(Instant::now());
+        }
         // Ссылка привязки живёт, пока показан QR: 10 минут.
         if self
             .pairing
