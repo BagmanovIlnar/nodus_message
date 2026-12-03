@@ -2777,7 +2777,17 @@ impl Core {
             .relay_pins()
             .into_iter()
             .find(|(a, _)| *a == addr)
-            .and_then(|(_, hex)| nodus_protocol::tls::parse_fp(&hex));
+            .map(|(_, hex)| hex)
+            .or_else(|| {
+                // До списка релеев отпечаток хранился один (relay.fp) — это был
+                // первый адрес списка; защищаем и его, пока нет записи в relay.pins.
+                let fp = storage::read_settings(&self.conn)
+                    .ok()?
+                    .get("relay.fp")?
+                    .clone();
+                (!fp.is_empty()).then_some(fp)
+            })
+            .and_then(|hex| nodus_protocol::tls::parse_fp(&hex));
         crate::relay::connect(addr, self.relay_gen, pin, self.tx.clone());
     }
 

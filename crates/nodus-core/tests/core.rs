@@ -3041,6 +3041,60 @@ fn relay_tls_pins_certificate_fingerprint() {
     relay2.stop();
 }
 
+/// До списка релеев отпечаток хранился один (`relay.fp`): после обновления он
+/// всё ещё защищает первый адрес, пока не появится запись в `relay.pins`.
+#[test]
+fn legacy_relay_fp_still_pins_after_upgrade() {
+    use nodus_protocol::tls::Identity;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let id = Identity::generate().unwrap();
+    let relay = nodus_relay::serve_tls_with_spool(listener, None, &id).unwrap();
+    let port = relay.local_addr().unwrap().port();
+    let tls_addr = format!("tls://127.0.0.1:{port}");
+    let dir = fresh_dir("relay-legacy-pin");
+    let a = open_in(&dir, "a.db", 1);
+    let mut ea = a.subscribe();
+    a.call_blocking(Command::SetSetting {
+        key: "relay.address".into(),
+        value: tls_addr.clone(),
+    })
+    .unwrap();
+    wait_until(&mut ea, |d| {
+        matches!(
+            d,
+            EventData::Relay {
+                connected: true,
+                ..
+            }
+        )
+    });
+    // База «до обновления»: списка закреплённых нет, один отпечаток — чужой.
+    let alien = nodus_protocol::tls::hex_fp(&Identity::generate().unwrap().fingerprint());
+    for (key, value) in [("relay.pins", String::new()), ("relay.fp", alien.clone())] {
+        a.call_blocking(Command::SetSetting {
+            key: key.into(),
+            value,
+        })
+        .unwrap();
+    }
+    drop(a);
+    // Перезапуск: адрес тот же — подключение с чужим сертификатом отвергается.
+    let a = open_in(&dir, "a.db", 1);
+    let mut ea = a.subscribe();
+    assert!(matches!(
+        wait_until(
+            &mut ea,
+            |d| matches!(d, EventData::Notice(n) if n.contains("отпечаток"))
+        ),
+        EventData::Notice(_)
+    ));
+    let Reply::Settings(s) = a.call_blocking(Command::GetSettings).unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(s.get("relay.fp").map(String::as_str), Some(alien.as_str()));
+    relay.stop();
+}
+
 /// Офлайн‑доставка через спул релея (M4): Боб ушёл, адрес мёртв — сообщение
 /// сдаётся релею («передано»), Боб при регистрации забирает его без единого
 /// соединения с Алисой, квитанция летит тем же спулом — у Алисы «доставлено».
