@@ -51,6 +51,9 @@ pub mod testing {
         held: Mutex<Vec<&'static str>>,
         pub(crate) ack_timeout_ms: AtomicI64,
         pub(crate) clock_offset_ms: AtomicI64,
+        probe_every_ms: AtomicI64,
+        /// Сколько рукопожатий завершилось на прямом (не релейном) соединении.
+        pub(crate) direct_handshakes: AtomicI64,
     }
 
     impl Knobs {
@@ -63,6 +66,8 @@ pub mod testing {
                 held: Mutex::new(Vec::new()),
                 ack_timeout_ms: AtomicI64::new(10_000),
                 clock_offset_ms: AtomicI64::new(0),
+                probe_every_ms: AtomicI64::new(600_000),
+                direct_handshakes: AtomicI64::new(0),
             }
         }
 
@@ -111,6 +116,23 @@ pub mod testing {
             while self.held.lock().unwrap().contains(&point) {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
+        }
+
+        /// Как часто пробовать напрямую собеседника, с которым говорим через
+        /// релей (по умолчанию 10 минут).
+        pub fn probe_every(&self, ms: i64) {
+            self.probe_every_ms.store(ms, Ordering::Relaxed);
+        }
+
+        /// Рукопожатий по прямому соединении (за всё время работы движка).
+        pub fn direct_handshakes(&self) -> i64 {
+            self.direct_handshakes.load(Ordering::Relaxed)
+        }
+
+        pub(crate) fn probe_every_dur(&self) -> std::time::Duration {
+            std::time::Duration::from_millis(
+                self.probe_every_ms.load(Ordering::Relaxed).max(0) as u64
+            )
         }
 
         /// Пауза до повтора и до «не отправлено» — в миллисекундах (по умолчанию 10 с).

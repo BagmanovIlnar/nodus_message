@@ -246,6 +246,51 @@ fn b_aid(_addr: std::net::SocketAddr, root: u8) -> Vec<u8> {
     identity(root, 4).0.aid
 }
 
+/// Каналы — не без меры: 129‑й к тому же клиенту получает «не в сети», релей жив.
+#[test]
+fn pipes_are_capped_per_client() {
+    let (_relay, addr) = spool();
+    let mut a = register(addr, 1, 2);
+    assert_eq!(recv(&mut a), RelayFrame::Welcome { online: vec![] });
+    let mut b = register(addr, 3, 4);
+    recv(&mut b);
+    recv(&mut a);
+    for tag in 0..128u64 {
+        send(
+            &mut a,
+            &RelayFrame::Open {
+                tag,
+                to: b.aid.clone(),
+                device: None,
+            },
+        );
+        assert_eq!(recv(&mut a), RelayFrame::Opened { tag, pipe: tag + 1 });
+        assert!(matches!(recv(&mut b), RelayFrame::Incoming { pipe, .. } if pipe == tag + 1));
+    }
+    send(
+        &mut a,
+        &RelayFrame::Open {
+            tag: 128,
+            to: b.aid.clone(),
+            device: None,
+        },
+    );
+    assert_eq!(recv(&mut a), RelayFrame::Offline { tag: 128 });
+    // Каналы закрываются — квота освобождается.
+    for pipe in 1..=128u64 {
+        send(&mut a, &RelayFrame::Close { pipe });
+    }
+    send(
+        &mut a,
+        &RelayFrame::Open {
+            tag: 200,
+            to: b.aid.clone(),
+            device: None,
+        },
+    );
+    assert!(matches!(recv(&mut a), RelayFrame::Opened { tag: 200, .. }));
+}
+
 #[test]
 fn registration_requires_fresh_valid_proof() {
     let (_relay, addr) = spool();

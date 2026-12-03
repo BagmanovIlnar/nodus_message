@@ -20,7 +20,7 @@ use prost::Message;
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -39,6 +39,10 @@ const SPOOL_MAX_BYTES: usize = 32 * 1024 * 1024;
 const SPOOL_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Одним `Spooled` не больше этого: декодер клиента читает кадры по 16 КиБ.
 const SPOOL_CHUNK: usize = 512 * 1024;
+/// Одновременно подключённых (включая не прошедших регистрацию) и каналов у
+/// одного клиента: релей — общий, исчерпание потоков и памяти недопустимо.
+const MAX_SESSIONS: usize = 4096;
+const MAX_PIPES: usize = 128;
 
 struct Peer {
     /// Очередь кадров этому клиенту; пишет поток его же сессии (TLS так умеет),
@@ -366,6 +370,7 @@ fn serve_impl(
     }
     let reg = Arc::new(Mutex::new(registry));
     let (next_pipe, next_gen) = (Arc::new(AtomicU64::new(1)), Arc::new(AtomicU64::new(1)));
+    let live = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     // STUN на том же порту по UDP: внешний адрес клиента для звонков (ADR‑031).
     let stun_port = stun_server(&listener, stop.clone());
@@ -373,43 +378,64 @@ fn serve_impl(
     std::thread::Builder::new()
         .name("nodus-relay-accept".into())
         .spawn({
-            let (reg, next_pipe, next_gen, stop) = (
+            let (reg, next_pipe, next_gen, stop, live) = (
                 reg.clone(),
                 next_pipe.clone(),
                 next_gen.clone(),
                 stop.clone(),
+                live.clone(),
             );
             let listener = listener.try_clone()?;
-            move || loop {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let (reg, np, ng) = (reg.clone(), next_pipe.clone(), next_gen.clone());
-                        let tls = tls.clone();
-                        let _ = std::thread::Builder::new()
-                            .name("nodus-relay-session".into())
-                            .spawn(move || {
-                                let control = match stream.try_clone() {
-                                    Ok(c) => c,
-                                    Err(_) => return,
-                                };
-                                let stream: BoxWire = match &tls {
-                                    Some(cfg) => match tls::server(stream, cfg) {
-                                        Ok(s) => s,
+            move || {
+                // Подряд неудачных accept: исчерпание дескрипторов и т. п. — не
+                // повод умирать; слушатель мёртв, только если не оживает 20 с.
+                let mut failures = 0u32;
+                loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            failures = 0;
+                            if live.load(Ordering::Relaxed) >= MAX_SESSIONS {
+                                eprintln!("nodus-relay: слишком много подключений — отказ");
+                                continue;
+                            }
+                            let _ = stream.set_nonblocking(false);
+                            let (reg, np, ng) = (reg.clone(), next_pipe.clone(), next_gen.clone());
+                            let tls = tls.clone();
+                            let live = live.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("nodus-relay-session".into())
+                                .spawn(move || {
+                                    live.fetch_add(1, Ordering::Relaxed);
+                                    let control = match stream.try_clone() {
+                                        Ok(c) => c,
                                         Err(_) => return,
-                                    },
-                                    None => Box::new(stream),
-                                };
-                                session(stream, control, reg, np, ng)
-                            });
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        if stop.load(Ordering::Relaxed) {
-                            break;
+                                    };
+                                    let stream: BoxWire = match &tls {
+                                        Some(cfg) => match tls::server(stream, cfg) {
+                                            Ok(s) => s,
+                                            Err(_) => return,
+                                        },
+                                        None => Box::new(stream),
+                                    };
+                                    session(stream, control, reg, np, ng);
+                                    live.fetch_sub(1, Ordering::Relaxed);
+                                });
                         }
-                        std::thread::sleep(Duration::from_millis(50));
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        Err(e) => {
+                            failures += 1;
+                            if failures >= 100 {
+                                eprintln!("nodus-relay: слушатель не оживает: {e}");
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(200));
+                        }
                     }
-                    Err(_) => break,
                 }
             }
         })?;
@@ -575,14 +601,27 @@ fn session(
                         }
                     })
                     .filter(|t| *t != sess);
-                let opened = target.map(|t| {
-                    let mut r = reg.lock().unwrap();
-                    let pipe = next_pipe.fetch_add(1, Ordering::Relaxed);
-                    r.pipes.insert(pipe, (sess, t));
-                    r.peers.get_mut(&t).unwrap().pipes.push(pipe);
-                    r.peers.get_mut(&sess).unwrap().pipes.push(pipe);
-                    (pipe, r.peers[&t].out.clone())
+                // Квота каналов — на каждого из сторон: клиент, открывающий
+                // каналы без меры, не должен съесть реестр.
+                let capped = target.is_some_and(|t| {
+                    let r = reg.lock().unwrap();
+                    r.peers
+                        .get(&sess)
+                        .is_some_and(|p| p.pipes.len() >= MAX_PIPES)
+                        || r.peers.get(&t).is_some_and(|p| p.pipes.len() >= MAX_PIPES)
                 });
+                let opened = if capped {
+                    None
+                } else {
+                    target.map(|t| {
+                        let mut r = reg.lock().unwrap();
+                        let pipe = next_pipe.fetch_add(1, Ordering::Relaxed);
+                        r.pipes.insert(pipe, (sess, t));
+                        r.peers.get_mut(&t).unwrap().pipes.push(pipe);
+                        r.peers.get_mut(&sess).unwrap().pipes.push(pipe);
+                        (pipe, r.peers[&t].out.clone())
+                    })
+                };
                 match opened {
                     Some((pipe, other)) => {
                         send(

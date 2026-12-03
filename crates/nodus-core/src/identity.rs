@@ -210,8 +210,8 @@ impl Device {
 /// Короткий ID для показа: первые 8 байт AID четырьмя группами.
 pub fn short_id(aid: &[u8]) -> String {
     let hex: Vec<String> = aid.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    (0..4)
-        .map(|i| hex[i * 2..i * 2 + 2].concat())
+    hex.chunks(2)
+        .map(|c| c.concat())
         .collect::<Vec<_>>()
         .join(" ")
 }

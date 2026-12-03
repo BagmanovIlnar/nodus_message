@@ -1,5 +1,6 @@
 //! Проверки хранилища и движка (спайк B + веха M1): `cargo test -p nodus-core`.
 use nodus_core::*;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 fn temp_db(name: &str) -> PathBuf {
@@ -2534,6 +2535,221 @@ fn relay_carries_chat_when_direct_address_is_dead() {
     drop(eb);
     wait_until(&mut ea, |d| online(d, conv_a.id, false));
     relay.stop();
+}
+
+/// Direct P2P когда можно (ADR‑033): чат шёл только через релей, прямой адрес
+/// ожил — движок сам пробует напрямую, и следующее сообщение идёт мимо релея.
+#[test]
+fn direct_probe_replaces_relay_channel() {
+    // Порт Боба: один и тот же до и после «смены сети».
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = nodus_relay::serve(listener).unwrap();
+    let relay_addr = relay.local_addr().unwrap().to_string();
+    let dir = fresh_dir("probe");
+    let (a, b) = (open_in(&dir, "a.db", 1), open_in(&dir, "b.db", 2));
+    let mut ea = a.subscribe();
+    let mut eb = b.subscribe();
+    names(&a, &b);
+    b.call_blocking(Command::StartListening { port }).unwrap();
+    let Reply::Invite(url) = b.call_blocking(Command::GetInvite).unwrap() else {
+        unreachable!()
+    };
+    for e in [&a, &b] {
+        e.call_blocking(Command::SetSetting {
+            key: "relay.address".into(),
+            value: relay_addr.clone(),
+        })
+        .unwrap();
+    }
+    assert!(matches!(
+        wait_until(&mut ea, |d| matches!(
+            d,
+            EventData::Relay {
+                connected: true,
+                ..
+            }
+        )),
+        EventData::Relay {
+            connected: true,
+            ..
+        }
+    ));
+    // Знакомство напрямую (группа создана, Боб получил сообщение), очередь пуста.
+    a.call_blocking(Command::Connect { target: url }).unwrap();
+    let conv_a = wait_until(
+        &mut ea,
+        |d| matches!(d, EventData::ConversationUpdated(c) if c.group_id.is_some() && c.address.is_some()),
+    );
+    let EventData::ConversationUpdated(conv_a) = conv_a else {
+        panic!("чат Боба")
+    };
+    let bob_addr = conv_a.address.clone().expect("адрес Боба из приглашения");
+    send(&a, conv_a.id, "напрямую при знакомстве");
+    wait_until(&mut eb, |d| matches!(d, EventData::MessageAdded(_)));
+    wait_until(
+        &mut ea,
+        |d| matches!(d, EventData::MessageUpdated(m) if m.id != 0 && matches!(m.state, Some(OutboxState::AckedByRecipient | OutboxState::Read))),
+    );
+    drop(b);
+    drop(eb);
+    assert_eq!(conv_a.address, Some(bob_addr));
+    // Боб вернулся с другим портом: адрес Алисы мёртв, чат — только через релей.
+    let b = open_in(&dir, "b.db", 2);
+    let mut eb = b.subscribe();
+    b.call_blocking(Command::SetSetting {
+        key: "relay.address".into(),
+        value: relay_addr.clone(),
+    })
+    .unwrap();
+    b.call_blocking(Command::StartListening { port: 0 })
+        .unwrap();
+    wait_until(&mut eb, |d| {
+        matches!(
+            d,
+            EventData::Relay {
+                connected: true,
+                ..
+            }
+        )
+    });
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let direct_before = a.knobs().direct_handshakes();
+    send(&a, conv_a.id, "через релей");
+    assert!(matches!(
+        wait_until(
+            &mut eb,
+            |d| matches!(d, EventData::MessageAdded(m) if m.text == "через релей")
+        ),
+        EventData::MessageAdded(_)
+    ));
+    // Боб снова на прежнем порту: релей видит его, Алиса — через пробник напрямую.
+    drop(b);
+    let b = open_in(&dir, "b.db", 2);
+    let mut eb = b.subscribe();
+    b.call_blocking(Command::SetSetting {
+        key: "relay.address".into(),
+        value: relay_addr.clone(),
+    })
+    .unwrap();
+    b.call_blocking(Command::StartListening { port }).unwrap();
+    wait_until(&mut eb, |d| {
+        matches!(
+            d,
+            EventData::Relay {
+                connected: true,
+                ..
+            }
+        )
+    });
+    a.knobs().probe_every(300);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while a.knobs().direct_handshakes() <= direct_before {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "пробник не дозвонился напрямую"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    send(&a, conv_a.id, "уже напрямую");
+    assert!(matches!(
+        wait_until(
+            &mut eb,
+            |d| matches!(d, EventData::MessageAdded(m) if m.text == "уже напрямую")
+        ),
+        EventData::MessageAdded(_)
+    ));
+    relay.stop();
+}
+
+/// Слушатель принимает и IPv6 (`[::]`, v4‑mapped тоже), адрес `[::1]:порт`
+/// разбирается; знакомство и сообщение по IPv6‑петле.
+#[test]
+fn ipv6_listener_and_bracketed_address() {
+    let dir = fresh_dir("ipv6");
+    let (a, b) = (open_in(&dir, "a.db", 1), open_in(&dir, "b.db", 2));
+    let mut ea = a.subscribe();
+    let mut eb = b.subscribe();
+    names(&a, &b);
+    let bob = listening(&b);
+    let port = bob.rsplit(':').next().unwrap().to_owned();
+    a.call_blocking(Command::Connect {
+        target: format!("[::1]:{port}"),
+    })
+    .unwrap();
+    let conv = wait_until(
+        &mut ea,
+        |d| matches!(d, EventData::ConversationUpdated(c) if c.title == "Боб"),
+    );
+    let EventData::ConversationUpdated(conv) = conv else {
+        panic!("чат Боба по IPv6")
+    };
+    send(&a, conv.id, "по шестой версии");
+    assert!(matches!(
+        wait_until(
+            &mut eb,
+            |d| matches!(d, EventData::MessageAdded(m) if m.text == "по шестой версии")
+        ),
+        EventData::MessageAdded(_)
+    ));
+}
+
+/// Лимит входящих: 64 рукопожатия одновременно, 65‑е соединение закрывается
+/// сразу; движок жив — Боб после этого знакомится как ни в чём не бывало.
+#[test]
+fn incoming_handshakes_are_capped() {
+    let dir = fresh_dir("cap");
+    let (a, b) = (open_in(&dir, "a.db", 1), open_in(&dir, "b.db", 2));
+    let mut ea = a.subscribe();
+    let mut eb = b.subscribe();
+    names(&a, &b);
+    let alice = listening(&a);
+    // Ждём, пока движок примет первые 64: они остаются открытыми.
+    let mut flood = Vec::new();
+    for _ in 0..64 {
+        let s = std::net::TcpStream::connect(&alice).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_millis(300)))
+            .unwrap();
+        flood.push(s);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let mut extra = std::net::TcpStream::connect(&alice).unwrap();
+    extra
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    assert_eq!(
+        extra.read(&mut byte).unwrap(),
+        0,
+        "лишнее соединение закрыто"
+    );
+    assert!(
+        flood[0].read(&mut byte).is_err(),
+        "в пределах лимита — открыто"
+    );
+    drop(flood);
+    drop(extra);
+    let (url, _) = invite(&b);
+    a.call_blocking(Command::Connect { target: url }).unwrap();
+    let conv = wait_until(
+        &mut ea,
+        |d| matches!(d, EventData::ConversationUpdated(c) if c.title == "Боб"),
+    );
+    let EventData::ConversationUpdated(conv) = conv else {
+        panic!("чат Боба")
+    };
+    send(&a, conv.id, "после флуда");
+    assert!(matches!(
+        wait_until(
+            &mut eb,
+            |d| matches!(d, EventData::MessageAdded(m) if m.text == "после флуда")
+        ),
+        EventData::MessageAdded(_)
+    ));
 }
 
 /// TLS к релею (ADR‑031): `tls://` — рукопожатие и чат как по обычному релею,

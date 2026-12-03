@@ -392,9 +392,13 @@ pub(crate) enum Input {
     Dialed {
         address: String,
         result: io::Result<TcpStream>,
+        /// Фоновый прямой пробник: неудача — без окна «не удалось подключиться».
+        quiet: bool,
     },
     Frame(u64, Frame),
     Closed(u64),
+    /// Слушатель входящих умер (не оживает 20 с) — прямые адреса нас больше не найдут.
+    ListenerDead(String),
     Shutdown,
     /// Релей (ADR‑029): потоки соединения запущены (`generation` — поколение).
     RelayUp {
@@ -520,6 +524,11 @@ const RETRY_POLL: Duration = Duration::from_millis(500);
 /// дольше `KEEPALIVE_DEAD` — считаем соединение мёртвым (сон, смена сети).
 const KEEPALIVE_EVERY: Duration = Duration::from_secs(30);
 const KEEPALIVE_DEAD: Duration = Duration::from_secs(90);
+/// Входящих соединений: не больше `MAX_HANDSHAKES` рукопожатий одновременно
+/// (каждое — 15 с и поток) и `MAX_CONNS` всего; лишние закрываются сразу.
+/// Свои звонки и каналы релея не считаются.
+const MAX_HANDSHAKES: usize = 64;
+const MAX_CONNS: usize = 256;
 
 /// Последний дескриптор закрыт — движок останавливается, соединения рвутся.
 impl Drop for Handle {
@@ -658,6 +667,8 @@ fn run(
         last_commit: HashMap::new(),
         rejoin_at: HashMap::new(),
         rejoin_waiting: HashSet::new(),
+        dialing: HashSet::new(),
+        probed: HashMap::new(),
     };
     // Привязка по ссылке (`--pair`): просим доступ, как только релей готов.
     if let Ok(settings) = storage::read_settings(&core.conn)
@@ -725,7 +736,18 @@ fn run(
                 core.tcp_conn(stream, None);
                 None
             }
-            Input::Dialed { address, result } => core.dialed(&address, result, &mut emit).err(),
+            Input::Dialed {
+                address,
+                result,
+                quiet,
+            } => core.dialed(&address, result, quiet, &mut emit).err(),
+            Input::ListenerDead(reason) => {
+                core.unlisten();
+                emit(EventData::Failed(format!(
+                    "Входящие соединения остановлены: {reason} — перезапустите Nodus"
+                )));
+                None
+            }
             Input::Frame(conn_id, frame) => core.frame(conn_id, frame, &mut emit).err(),
             Input::Closed(conn_id) => {
                 core.closed(conn_id, &mut emit);
@@ -1515,6 +1537,10 @@ struct Core {
     /// Перезаход отложен: нет проверенного соединения с членом группы —
     /// повторить, когда появится (`verified`).
     rejoin_waiting: HashSet<GroupId>,
+    /// Адреса, по которым прямо сейчас звоним (`dial`), и когда в последний раз
+    /// пробовали напрямую (`PROBE_EVERY`).
+    dialing: HashSet<String>,
+    probed: HashMap<String, Instant>,
 }
 
 /// Привязка этого (нового) устройства: AID старого, его одноразовый ключ из
@@ -2313,8 +2339,11 @@ impl Core {
         if self.port != 0 {
             return Ok(self.my_address());
         }
-        // Все интерфейсы: так работает и локальная сеть.
-        let listener = TcpListener::bind(("0.0.0.0", port)).map_err(net_err)?;
+        // Все интерфейсы, IPv4 и IPv6 (`[::]` принимает и v4‑mapped): так работает
+        // и локальная сеть. Без IPv6 на машине — только IPv4.
+        let listener = TcpListener::bind(std::net::SocketAddr::from(([0u16; 8], port)))
+            .or_else(|_| TcpListener::bind(("0.0.0.0", port)))
+            .map_err(net_err)?;
         let local = listener.local_addr().map_err(net_err)?;
         self.port = local.port();
         self.listener = Some(local);
@@ -2329,9 +2358,14 @@ impl Core {
             std::thread::Builder::new()
                 .name("nodus-accept".into())
                 .spawn(move || {
+                    // Подряд неудачных accept (исчерпание дескрипторов, обрыв
+                    // до принятия) — переживаем; мёртв слушатель, только если не
+                    // оживает 20 с — тогда говорим двигателю.
+                    let mut failures = 0u32;
                     loop {
                         match listener.accept() {
                             Ok((stream, _)) => {
+                                failures = 0;
                                 let _ = stream.set_nonblocking(false);
                                 if tx.send(Input::Accepted(stream)).is_err() {
                                     break;
@@ -2343,7 +2377,14 @@ impl Core {
                                 }
                                 std::thread::sleep(Duration::from_millis(50));
                             }
-                            Err(_) => break,
+                            Err(e) => {
+                                failures += 1;
+                                if failures >= 100 {
+                                    let _ = tx.send(Input::ListenerDead(e.to_string()));
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(200));
+                            }
                         }
                     }
                 })
@@ -2381,9 +2422,13 @@ impl Core {
         // ponytail: запись в сокет — из потока движка, таймаут 5 с; зависший
         // собеседник на это время задержит ответы на команды UI.
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        // IPv6 — в скобках: `remote` идёт в `call_back` («адрес:порт») и в лог.
         let remote = stream
             .peer_addr()
-            .map(|a| a.ip().to_string())
+            .map(|a| match a.ip().to_canonical() {
+                ip if ip.is_ipv6() => format!("[{ip}]"),
+                ip => ip.to_string(),
+            })
             .unwrap_or_default();
         let writer = stream.try_clone().ok()?;
         self.add_conn(Box::new(writer), Box::new(stream), dialed, remote)
@@ -2397,6 +2442,15 @@ impl Core {
         dialed: Option<String>,
         remote: String,
     ) -> Option<u64> {
+        // Лимит — только для входящих по TCP (`dialed == None`): свои звонки и
+        // каналы релея не подводят. Лишнее закрывается вместе с сокетом.
+        if dialed.is_none()
+            && (self.conns.len() >= MAX_CONNS
+                || self.conns.values().filter(|c| !c.ready).count() >= MAX_HANDSHAKES)
+        {
+            trace(format!("входящее от {remote} отказано: лимит соединений"));
+            return None;
+        }
         let id = self.next_conn;
         self.next_conn += 1;
         trace(format!(
@@ -2963,27 +3017,81 @@ impl Core {
     }
 
     fn dial(&mut self, address: &str) {
+        self.dial_quiet(address, false)
+    }
+
+    /// `quiet` — фоновый пробник: неудача только в лог, без окна.
+    fn dial_quiet(&mut self, address: &str, quiet: bool) {
         let tx = self.tx.clone();
         let address = address.to_owned();
+        self.dialing.insert(address.clone());
         std::thread::Builder::new()
             .name("nodus-dial".into())
             .spawn(move || {
                 let result = dial(&address);
-                let _ = tx.send(Input::Dialed { address, result });
+                let _ = tx.send(Input::Dialed {
+                    address,
+                    result,
+                    quiet,
+                });
             })
             .expect("не удалось запустить поток подключения");
+    }
+
+    /// Direct P2P когда можно (ADR‑033): собеседник онлайн у релея или говорит
+    /// с нами только через релей, а прямой адрес известен — раз в `PROBE_EVERY`
+    /// звоним напрямую; удачный пробник заменяет канал релея.
+    fn probe_direct(&mut self, emit: &mut impl FnMut(EventData)) -> Result<()> {
+        let every = self.knobs.probe_every_dur();
+        let mut targets: Vec<String> = Vec::new();
+        for conv in storage::conversations(&self.conn)? {
+            if conv.kind != ConversationKind::Dm {
+                continue;
+            }
+            let Some(aid) = conv.peer_aid.as_deref() else {
+                continue;
+            };
+            // «релей:…» — не адрес, а пометка «знакомы через релея».
+            let Some(address) = conv.address.as_deref().filter(|a| !a.starts_with("релей:"))
+            else {
+                continue;
+            };
+            let conns = self.conns_of(aid);
+            let online =
+                !conns.is_empty() || self.relay.as_ref().is_some_and(|r| r.online.contains(aid));
+            let relay_only = conns.iter().all(|id| self.conns[id].remote == "релей");
+            if online
+                && relay_only
+                && !self.dialing.contains(address)
+                && self.probed.get(address).is_none_or(|t| t.elapsed() > every)
+            {
+                targets.push(address.to_owned());
+            }
+        }
+        for address in targets {
+            trace(format!("пробуем напрямую: {address}"));
+            self.probed.insert(address.clone(), Instant::now());
+            self.dial_quiet(&address, true);
+        }
+        let _ = emit;
+        Ok(())
     }
 
     fn dialed(
         &mut self,
         address: &str,
         result: io::Result<TcpStream>,
+        quiet: bool,
         emit: &mut impl FnMut(EventData),
     ) -> Result<()> {
+        self.dialing.remove(address);
         let stream = match result {
             Ok(stream) => stream,
             Err(e) => {
                 trace(format!("не удалось подключиться к {address}: {e}"));
+                if quiet {
+                    return Ok(());
+                }
                 emit(EventData::Failed(format!(
                     "Не удалось подключиться к {address}: {}",
                     human_io(&e)
@@ -3923,7 +4031,8 @@ impl Core {
                 conn.ready = true;
                 conn.pending = None;
                 conn.device = Some(credential.device_pk.clone());
-                conn.call_back = (port > 0).then(|| format!("{remote}:{port}"));
+                conn.call_back =
+                    (port > 0 && remote != "релей").then(|| format!("{remote}:{port}"));
                 // Как у ответчика: кто нам ответил — пригодится для Welcome и
                 // «добавьте меня» (новое устройство знакомого).
                 conn.hello = Some(HelloPeer {
@@ -3973,7 +4082,10 @@ impl Core {
                     return Ok(());
                 }
                 let name = storage::clean_name(&name);
-                let address = self.conns[&conn_id].dialed.clone();
+                let address = self.conns[&conn_id]
+                    .dialed
+                    .clone()
+                    .filter(|a| !a.starts_with("релей:"));
                 // Звонившему AID и ключи собеседника говорит сам этот кадр.
                 let credential = self.check_peer(&aid, &root, &credential)?;
                 self.set_device(conn_id, &credential.device_pk);
@@ -4085,7 +4197,12 @@ impl Core {
                 // соединение закрывает та сторона, что его создала.
             }
             Frame::Resumed { aid } => {
-                let address = self.conns[&conn_id].dialed.clone();
+                // Адрес собеседника — только с прямого звонка: «релей:…» — пометка
+                // канала, адресом она не становится (иначе прямой пробник не найдёт адрес).
+                let address = self.conns[&conn_id]
+                    .dialed
+                    .clone()
+                    .filter(|a| !a.starts_with("релей:"));
                 let hello = self.conns[&conn_id].hello.clone();
                 match storage::conversation_by_aid(&self.conn, &aid)? {
                     Some(mut conv) => {
@@ -6008,6 +6125,43 @@ impl Core {
         let conn = self.conns.get_mut(&conn_id).expect("соединение есть");
         let first = !conn.verified;
         conn.verified = true;
+        // Direct P2P когда можно (ADR‑033): проверенный прямой канал заменяет
+        // канал релея тому же устройству; канал релея при живом прямом — лишний.
+        let (direct, peer, device) = (
+            conn.remote != "релей",
+            conn.peer.clone(),
+            conn.device.clone(),
+        );
+        if first && direct {
+            self.knobs
+                .direct_handshakes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let mut redundant = Vec::new();
+        for (&id, c) in self.conns.iter() {
+            if id == conn_id
+                || c.superseded
+                || !c.verified
+                || c.peer != peer
+                || !c.same_device(device.as_deref())
+            {
+                continue;
+            }
+            // Прямой проверен — релейный и второй прямой лишние; релейный
+            // проверен, а прямой уже есть — лишний он сам.
+            if direct || c.remote == "релей" {
+                redundant.push(id);
+            } else {
+                redundant.push(conn_id);
+                break;
+            }
+        }
+        for id in redundant {
+            trace(format!(
+                "соединение {id}: лишнее — тем же устройством есть прямое"
+            ));
+            self.supersede(id);
+        }
         {
             // Свои устройства в сети, но не в этой группе (чат создан без них) —
             // добавляем; ждавший проверенного соединения перезаход — тоже.
@@ -6452,6 +6606,7 @@ impl Core {
             ));
             self.call_end(id, false, emit);
         }
+        self.probe_direct(emit)?;
         // Прямые соединения без кадров дольше 30 с — Ping внутри MLS; без Pong 90 с — мертво.
         let (mut probe, mut dead) = (Vec::new(), Vec::new());
         for (id, c) in self.conns.iter() {
@@ -7438,17 +7593,31 @@ fn lan_ip() -> Option<std::net::IpAddr> {
 pub(crate) fn dial(address: &str) -> io::Result<TcpStream> {
     let bad = |msg: &str| io::Error::new(io::ErrorKind::InvalidInput, msg);
     let address = address.trim();
-    let (host, port) = address
-        .rsplit_once(':')
-        .ok_or_else(|| bad("нужно «адрес:порт», например 127.0.0.1:4881"))?;
+    // IPv6 — в скобках: `[::1]:4881`; иначе последний «:» — перед портом.
+    let (host, port) = match address.strip_prefix('[') {
+        Some(rest) => rest
+            .split_once("]:")
+            .ok_or_else(|| bad("нужно «[адрес]:порт»"))?,
+        None => address
+            .rsplit_once(':')
+            .ok_or_else(|| bad("нужно «адрес:порт», например 127.0.0.1:4881"))?,
+    };
     let port: u16 = port.trim().parse().map_err(|_| bad("порт — число"))?;
     let host = host.trim();
     let host = if host.is_empty() { "127.0.0.1" } else { host };
     let mut last = None;
-    let addrs: Vec<SocketAddr> = (host, port)
-        .to_socket_addrs()?
-        .filter(|a| !a.ip().is_unspecified())
-        .collect();
+    // Литерал адреса — без DNS; имя — через резолвер (все адреса, IPv6 тоже).
+    let literal = host
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .map(|ip| SocketAddr::new(ip, port));
+    let addrs: Vec<SocketAddr> = match literal {
+        Some(a) => vec![a],
+        None => (host, port)
+            .to_socket_addrs()?
+            .filter(|a| !a.ip().is_unspecified())
+            .collect(),
+    };
     for addr in addrs {
         match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
             Ok(stream) => return Ok(stream),
