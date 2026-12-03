@@ -19,11 +19,11 @@ use nodus_protocol::{RelayFrame, framing};
 use prost::Message;
 use std::collections::HashMap;
 use std::io::Write;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Aid = [u8; 32];
 
@@ -43,6 +43,29 @@ const SPOOL_CHUNK: usize = 512 * 1024;
 /// одного клиента: релей — общий, исчерпание потоков и памяти недопустимо.
 const MAX_SESSIONS: usize = 4096;
 const MAX_PIPES: usize = 128;
+/// Подключений с одного адреса в минуту: легальный клиент переподключается не
+/// чаще раза в 5 с, а флуд `Hello` (проверка подписи — CPU) с одного адреса обрезается.
+const REG_PER_MIN: u32 = 60;
+
+/// Счётчик подключений по адресам: окно минута, лишнее — закрыть сразу.
+#[derive(Default)]
+struct Limiter(Arc<Mutex<HashMap<IpAddr, (Instant, u32)>>>);
+
+impl Limiter {
+    fn allow(&self, ip: IpAddr) -> bool {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 4096 {
+            map.retain(|_, (t, _)| t.elapsed() < Duration::from_secs(60));
+        }
+        let now = Instant::now();
+        let e = map.entry(ip).or_insert((now, 0));
+        if e.0.elapsed() >= Duration::from_secs(60) {
+            *e = (now, 0);
+        }
+        e.1 += 1;
+        e.1 <= REG_PER_MIN
+    }
+}
 
 struct Peer {
     /// Очередь кадров этому клиенту; пишет поток его же сессии (TLS так умеет),
@@ -372,6 +395,7 @@ fn serve_impl(
     let (next_pipe, next_gen) = (Arc::new(AtomicU64::new(1)), Arc::new(AtomicU64::new(1)));
     let live = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
+    let limiter = Limiter::default();
     // STUN на том же порту по UDP: внешний адрес клиента для звонков (ADR‑031).
     let stun_port = stun_server(&listener, stop.clone());
     listener.set_nonblocking(true)?;
@@ -385,6 +409,7 @@ fn serve_impl(
                 stop.clone(),
                 live.clone(),
             );
+            let limiter = Limiter(limiter.0.clone());
             let listener = listener.try_clone()?;
             move || {
                 // Подряд неудачных accept: исчерпание дескрипторов и т. п. — не
@@ -392,8 +417,11 @@ fn serve_impl(
                 let mut failures = 0u32;
                 loop {
                     match listener.accept() {
-                        Ok((stream, _)) => {
+                        Ok((stream, peer)) => {
                             failures = 0;
+                            if !limiter.allow(peer.ip()) {
+                                continue; // флуд с этого адреса — закрываем не читая
+                            }
                             if live.load(Ordering::Relaxed) >= MAX_SESSIONS {
                                 eprintln!("nodus-relay: слишком много подключений — отказ");
                                 continue;

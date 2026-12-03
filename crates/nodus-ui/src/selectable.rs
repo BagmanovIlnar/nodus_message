@@ -22,16 +22,16 @@ use iced::{
 /// Абзац рендерера — тот же тип, что внутри `rich_text`.
 type Paragraph = <Renderer as text::Renderer>::Paragraph;
 pub type Spans<'a> = Vec<Span<'a, String, Font>>;
-type OnChange<'a> = Box<dyn Fn(i64, Option<(usize, usize)>) -> Message + 'a>;
 
-/// Текст с выделением: `range` — выделенные символы этого сообщения (или `None`).
+/// Текст с выделением. `drag` — якорь идущего протаскивания `(сообщение, символ)`:
+/// указатель может зайти в чужое сообщение и продолжить выделение там; подсветку
+/// несут сами спаны (`highlight`).
 pub struct Selectable<'a> {
     rich: Element<'a, Message>,
     spans: Spans<'a>,
     id: i64,
-    range: Option<(usize, usize)>,
+    drag: Option<(i64, usize)>,
     size: f32,
-    on_change: OnChange<'a>,
 }
 
 /// `rich_text` + выделение мышью; ссылки кликабельны как раньше.
@@ -40,8 +40,7 @@ pub fn selectable<'a>(
     size: f32,
     color: Color,
     id: i64,
-    range: Option<(usize, usize)>,
-    on_change: impl Fn(i64, Option<(usize, usize)>) -> Message + 'a,
+    drag: Option<(i64, usize)>,
 ) -> Selectable<'a> {
     Selectable {
         rich: iced::widget::rich_text(spans.clone())
@@ -51,9 +50,8 @@ pub fn selectable<'a>(
             .into(),
         spans,
         id,
-        range,
+        drag,
         size,
-        on_change: Box::new(on_change),
     }
 }
 
@@ -103,8 +101,6 @@ struct State {
     line_starts: Vec<usize>,
     /// Где началось протаскивание (символ); `None` — кнопка не нажата.
     anchor: Option<usize>,
-    /// Дошёл ли протаскивание до другого символа.
-    head: Option<usize>,
 }
 
 impl State {
@@ -115,7 +111,6 @@ impl State {
             plain: String::new(),
             line_starts: Vec::new(),
             anchor: None,
-            head: None,
         }
     }
 
@@ -259,36 +254,35 @@ impl<'a> Widget<Message, Theme, Renderer> for Selectable<'a> {
         let at = |p: Point| Point::new(p.x - bounds.x, p.y - bounds.y);
         {
             let state = tree.state.downcast_mut::<State>();
+            let over = cursor.position().filter(|p| bounds.contains(*p));
             match event {
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                    state.head = None;
-                    state.anchor = cursor
-                        .position()
-                        .filter(|p| bounds.contains(*p))
-                        .and_then(|p| state.offset(at(p)));
-                    // Клик мимо этого текста — снять выделение, если оно было здесь.
-                    if state.anchor.is_none() && self.range.is_some() {
-                        shell.publish((self.on_change)(self.id, None));
+                    if let Some(a) = over.and_then(|p| state.offset(at(p))) {
+                        state.anchor = Some(a);
+                        shell.publish(Message::TextPress(self.id, a));
                     }
                 }
-                Event::Mouse(mouse::Event::CursorMoved { .. }) if state.anchor.is_some() => {
-                    if let Some((a, h)) = cursor
-                        .position()
-                        .and_then(|p| state.offset(at(p)))
-                        .zip(state.anchor)
-                    {
-                        state.head = Some(h);
-                        if a != h {
-                            shell.publish((self.on_change)(self.id, Some((a.min(h), a.max(h)))));
-                        }
+                Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                    let Some(h) = over.and_then(|p| state.offset(at(p))) else {
+                        return;
+                    };
+                    // Своё протаскивание — либо чужое зашло в этот текст.
+                    if let Some(a) = state.anchor {
+                        shell.publish(Message::TextSelect(crate::Selection {
+                            anchor: (self.id, a),
+                            head: (self.id, h),
+                        }));
+                    } else if let Some(anchor) = self.drag {
+                        shell.publish(Message::TextSelect(crate::Selection {
+                            anchor,
+                            head: (self.id, h),
+                        }));
                     }
                 }
-                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                    // Клик без протаскивания — снять выделение.
-                    if state.anchor.is_some() && state.head.is_none() && self.range.is_some() {
-                        shell.publish((self.on_change)(self.id, None));
-                    }
-                    state.anchor = None;
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                    if state.anchor.take().is_some() =>
+                {
+                    shell.publish(Message::TextRelease);
                 }
                 _ => {}
             }

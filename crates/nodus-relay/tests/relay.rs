@@ -291,6 +291,24 @@ fn pipes_are_capped_per_client() {
     assert!(matches!(recv(&mut a), RelayFrame::Opened { tag: 200, .. }));
 }
 
+/// Флуд подключений с одного адреса: 60 в минуту проходит, 61‑е закрывается
+/// не читая; обычные регистрации в пределах лимита работают как раньше.
+#[test]
+fn connections_are_rate_limited_per_ip() {
+    let (_relay, addr) = spool();
+    let mut c = register(addr, 1, 1);
+    assert_eq!(recv(&mut c), RelayFrame::Welcome { online: vec![] });
+    let streams: Vec<_> = (1..60).map(|_| TcpStream::connect(addr).unwrap()).collect();
+    let mut extra = TcpStream::connect(addr).unwrap();
+    let _ = extra.set_read_timeout(Some(Duration::from_secs(5)));
+    assert_eq!(
+        extra.read(&mut [0u8; 1]).unwrap(),
+        0,
+        "61‑е подключение с адреса закрыто сразу"
+    );
+    drop(streams);
+}
+
 #[test]
 fn registration_requires_fresh_valid_proof() {
     let (_relay, addr) = spool();

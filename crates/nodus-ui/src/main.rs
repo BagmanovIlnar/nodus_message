@@ -138,8 +138,10 @@ pub enum Message {
     JumpToMessage(i64),
     /// «Скопировать ссылку» на сообщение.
     CopyLink(i64),
-    /// Выделение текста мышью в сообщении: диапазон в символах (`None` — снято).
-    TextSelect(i64, Option<(usize, usize)>),
+    /// Выделение мышью: нажатие в тексте (якорь), текущий диапазон, отпускание.
+    TextPress(i64, usize),
+    TextSelect(Selection),
+    TextRelease,
     /// Ctrl/Cmd+C — скопировать выделенный фрагмент; клик левой кнопкой — снять выделение.
     CopySelection,
     ClickAnywhere,
@@ -518,8 +520,10 @@ pub struct App {
     pub highlight: Option<i64>,
     /// Переход к сообщению, которого нет на подгруженной странице: дочитываем и скроллим.
     pub jump_to: Option<i64>,
-    /// Выделенный мышью фрагмент: `(сообщение, начало, конец)` в символах.
-    pub selection: Option<(i64, usize, usize)>,
+    /// Выделенный мышью фрагмент — от якоря до указателя, может идти через несколько сообщений.
+    pub selection: Option<Selection>,
+    /// Идёт протаскивание: якорь `(сообщение, символ)`.
+    pub drag: Option<(i64, usize)>,
     /// Режим мультивыбора и отмеченные сообщения.
     pub selecting: Option<Vec<i64>>,
     pub dialog: Option<Dialog>,
@@ -765,6 +769,7 @@ impl App {
             highlight: None,
             jump_to: None,
             selection: None,
+            drag: None,
             selecting: None,
             contact: None,
             devices: None,
@@ -1298,11 +1303,45 @@ fn load(engine: &Engine, conversation_id: i64, before: Option<i64>) -> Task<Mess
 
 /// Переход к найденному: открыть чат, показать сообщение (его самого, если
 /// соседи ещё не подгружены) и подсветить.
-/// Выделенный фрагмент сообщения (или весь текст, если выделения нет) — для буфера.
-fn selected_text(m: &CoreMessage, selection: Option<(i64, usize, usize)>) -> Option<String> {
-    let plain: String = view::markup(&m.text).into_iter().map(|(t, _)| t).collect();
-    let (_, s, e) = selection?;
-    Some(plain.chars().skip(s).take(e.saturating_sub(s)).collect())
+/// Выделение мышью: от `anchor` до `head` — `(сообщение, символ)`; между ними
+/// сообщения выделены целиком, как в TD.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Selection {
+    pub anchor: (i64, usize),
+    pub head: (i64, usize),
+}
+
+impl Selection {
+    /// Диапазон в символах для сообщения `id` (`usize::MAX` — до конца); `None` — не задето.
+    pub fn range_in(&self, msgs: &[CoreMessage], id: i64) -> Option<(usize, usize)> {
+        let pos = |x: i64| msgs.iter().position(|m| m.id == x);
+        let (ia, ih, i) = (pos(self.anchor.0)?, pos(self.head.0)?, pos(id)?);
+        let (a, h) = (self.anchor.1, self.head.1);
+        Some(match (i == ia, i == ih) {
+            (true, true) => (a.min(h), a.max(h)),
+            (true, false) if ia < ih => (a, usize::MAX),
+            (true, false) => (0, a),
+            (false, true) if ih > ia => (0, h),
+            (false, true) => (h, usize::MAX),
+            _ if i > ia.min(ih) && i < ia.max(ih) => (0, usize::MAX),
+            _ => return None,
+        })
+    }
+}
+
+/// Выделенный фрагмент (все задетые сообщения через строку, без разметки) — для буфера.
+fn selected_text(app: &App) -> Option<String> {
+    let sel = app.selection?;
+    let msgs = &app.chats[app.selected].messages;
+    let parts: Vec<String> = msgs
+        .iter()
+        .filter_map(|m| {
+            let (s, e) = sel.range_in(msgs, m.id)?;
+            let plain: String = view::markup(&m.text).into_iter().map(|(t, _)| t).collect();
+            Some(plain.chars().skip(s).take(e.saturating_sub(s)).collect())
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
 /// Отмеченные в режиме мультивыбора сообщения — в порядке чата.
@@ -1604,8 +1643,16 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             app.menu = None;
             return call(&app.engine, Command::MessageLink { id });
         }
-        Message::TextSelect(id, range) => {
-            app.selection = range.map(|(s, e)| (id, s, e));
+        Message::TextPress(id, at) => {
+            app.drag = Some((id, at));
+            return Task::none();
+        }
+        Message::TextSelect(sel) => {
+            app.selection = Some(sel);
+            return Task::none();
+        }
+        Message::TextRelease => {
+            app.drag = None;
             return Task::none();
         }
         Message::ClickAnywhere => {
@@ -1613,13 +1660,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             return Task::none();
         }
         Message::CopySelection => {
-            return match app.chats[app.selected]
-                .messages
-                .iter()
-                .rev()
-                .find(|m| Some(m.id) == app.selection.map(|(id, _, _)| id))
-                .and_then(|m| selected_text(m, app.selection))
-            {
+            return match selected_text(app) {
                 Some(text) => iced::clipboard::write(text),
                 None => Task::none(),
             };
@@ -3698,31 +3739,49 @@ mod tests {
         drain(events, app);
     }
 
-    /// Выделение фрагмента: `(сообщение, начало, конец)` хранится в приложении,
-    /// копируются символы без разметки, клик мимо — снимает выделение.
+    /// Выделение: якорь и указатель в одном сообщении и в разных (средние —
+    /// целиком, оба направления), копируются символы без разметки, клик мимо —
+    /// снимает, копирование не снимает.
     #[test]
     fn text_selection_copy_and_clear() {
         let (_engine, mut app, ms) = saved_app();
-        let _ = update(&mut app, Message::TextSelect(ms[0].id, Some((1, 3))));
-        assert_eq!(app.selection, Some((ms[0].id, 1, 3)));
+        let same = Selection {
+            anchor: (ms[0].id, 1),
+            head: (ms[0].id, 3),
+        };
+        let _ = update(&mut app, Message::TextSelect(same));
+        assert_eq!(app.selection, Some(same));
         let _ = update(&mut app, Message::ClickAnywhere);
         assert_eq!(app.selection, None);
-        let _ = update(&mut app, Message::TextSelect(ms[0].id, Some((1, 3))));
+        // Через три сообщения: «раз», «два», «три» → «з», «два», «т».
+        let across = Selection {
+            anchor: (ms[0].id, 2),
+            head: (ms[2].id, 1),
+        };
+        let _ = update(&mut app, Message::TextSelect(across));
         let _ = update(&mut app, Message::CopySelection);
-        assert_eq!(
-            app.selection,
-            Some((ms[0].id, 1, 3)),
-            "копирование не снимает"
-        );
+        assert_eq!(app.selection, Some(across), "копирование не снимает");
+        assert_eq!(selected_text(&app).as_deref(), Some("з\nдва\nт"));
+        let back = Selection {
+            anchor: (ms[2].id, 1),
+            head: (ms[0].id, 2),
+        };
+        let _ = update(&mut app, Message::TextSelect(back));
+        assert_eq!(selected_text(&app).as_deref(), Some("з\nдва\nт"));
         let m = CoreMessage {
             text: "**жирный** текст".into(),
             ..ms[0].clone()
         };
+        let one = [m.clone()];
         assert_eq!(
-            selected_text(&m, Some((m.id, 0, 7))).as_deref(),
-            Some("жирный ")
+            Selection {
+                anchor: (m.id, 0),
+                head: (m.id, 7)
+            }
+            .range_in(&one, m.id),
+            Some((0, 7)),
+            "символы — без учёта разметки"
         );
-        assert_eq!(selected_text(&m, None), None);
     }
 
     /// Мультивыбор: «Выбрать сообщения» включает режим с текущим сообщением,

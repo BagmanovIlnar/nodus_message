@@ -214,11 +214,14 @@ fn menu_overlay<'a>(app: &'a App, menu: Menu) -> El<'a> {
     if !m.service {
         items.push(quick_reactions(m, p));
     }
-    // Копируем выделенный фрагмент, если он есть в этом сообщении, иначе весь текст.
+    // Копируем выделение целиком, если оно задевает это сообщение, иначе весь текст.
     let copy = app
         .selection
-        .filter(|(id, _, _)| *id == m.id)
-        .and_then(|sel| crate::selected_text(m, Some(sel)))
+        .filter(|sel| {
+            sel.range_in(&app.chats[app.selected].messages, m.id)
+                .is_some()
+        })
+        .and_then(|_| crate::selected_text(app))
         .unwrap_or_else(|| preview_text(m));
     items.extend([
         menu_item("Ответить", p, Message::Reply(m.clone())),
@@ -1026,6 +1029,29 @@ fn dialog_overlay<'a>(app: &'a App) -> El<'a> {
         .align_x(Alignment::Center)
         .into();
     Stack::with_children(vec![veil, card]).into()
+}
+
+/// Чекбокс мультивыбора — круглый, акцент с белой галочкой, как в TD.
+fn check_style(status: checkbox::Status, p: Palette) -> checkbox::Style {
+    let on = matches!(
+        status,
+        checkbox::Status::Active { is_checked: true }
+            | checkbox::Status::Hovered { is_checked: true }
+    );
+    checkbox::Style {
+        background: if on {
+            p.accent.into()
+        } else {
+            Color::TRANSPARENT.into()
+        },
+        icon_color: p.on_accent,
+        border: Border {
+            radius: 10.0.into(),
+            width: 1.5,
+            color: if on { p.accent } else { p.window_sub_fg },
+        },
+        text_color: None,
+    }
 }
 
 /// Режим мультивыбора: вместо композера — счётчик и действия, как в TD.
@@ -2390,10 +2416,7 @@ fn message_list<'a>(app: &'a App) -> El<'a> {
             continue;
         }
         let highlight = app.highlight == Some(m.id);
-        let select = app
-            .selection
-            .filter(|(id, _, _)| *id == m.id)
-            .map(|(_, s, e)| (s, e));
+        let select = app.selection.and_then(|s| s.range_in(msgs, m.id));
         let row = lazy(
             RowKey {
                 m: m.clone(),
@@ -2403,6 +2426,7 @@ fn message_list<'a>(app: &'a App) -> El<'a> {
                 last: !next.is_some_and(|x| groups_with(m, x)),
                 highlight,
                 select,
+                drag: app.drag,
                 selecting: app.selecting.is_some(),
                 selected: app
                     .selecting
@@ -2469,6 +2493,8 @@ struct RowKey {
     highlight: bool,
     /// Выделенный мышью фрагмент текста `(начало, конец)` в символах.
     select: Option<(usize, usize)>,
+    /// Якорь идущего протаскивания: строка перестраивается, когда оно началось или кончилось.
+    drag: Option<(i64, usize)>,
     /// Режим мультивыбора и отмечено ли это сообщение.
     selecting: bool,
     selected: bool,
@@ -2522,6 +2548,7 @@ fn message_row(row: &RowKey) -> El<'static> {
             row.last,
             row.highlight,
             row.select,
+            row.drag,
             row.selecting,
             row.reply.clone(),
             row.thumb.as_ref().map(|t| t.0.clone()),
@@ -2539,6 +2566,7 @@ fn message_row(row: &RowKey) -> El<'static> {
         line = line.push(
             checkbox(row.selected)
                 .size(20.0)
+                .style(move |_, s| check_style(s, p))
                 .on_toggle(move |_| Message::ToggleSelect(m.id)),
         );
     }
@@ -2605,6 +2633,7 @@ fn bubble(
     last: bool,
     highlight: bool,
     select: Option<(usize, usize)>,
+    drag: Option<(i64, usize)>,
     selecting: bool,
     reply: Option<(i64, String, String)>,
     thumb: Option<iced::widget::image::Handle>,
@@ -2685,7 +2714,7 @@ fn bubble(
     content = content.push(
         row![
             // максимум оставляет место часам и галочкам справа снизу
-            container(formatted(m, p, select, selecting)).max_width(340.0),
+            container(formatted(m, p, select, drag, selecting)).max_width(340.0),
             time_block(m, date_color, p)
         ]
         .spacing(6.0)
@@ -3050,7 +3079,13 @@ pub(crate) fn markup(s: &str) -> Vec<(String, Mark)> {
     out
 }
 
-fn formatted(m: &Msg, p: Palette, select: Option<(usize, usize)>, selecting: bool) -> El<'static> {
+fn formatted(
+    m: &Msg,
+    p: Palette,
+    select: Option<(usize, usize)>,
+    drag: Option<(i64, usize)>,
+    selecting: bool,
+) -> El<'static> {
     let s = &m.text;
     let mut spans: Vec<Span<'static, String>> = markup(s)
         .into_iter()
@@ -3095,8 +3130,7 @@ fn formatted(m: &Msg, p: Palette, select: Option<(usize, usize)>, selecting: boo
         13.0,
         p.window_fg,
         m.id,
-        select,
-        Message::TextSelect,
+        drag,
     )
     .into()
 }
