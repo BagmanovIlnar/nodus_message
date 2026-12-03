@@ -2724,6 +2724,62 @@ fn direct_probe_replaces_relay_channel() {
     relay.stop();
 }
 
+/// Несколько релеев в одной настройке (через запятую): недоступный первый —
+/// через 5 с пробуем второй и регистрируемся на нём; отпечаток закреплён по
+/// адресу именно этого релея.
+#[test]
+fn relay_list_fails_over_to_next() {
+    use nodus_protocol::tls::Identity;
+    let dead = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("tls://{}", l.local_addr().unwrap())
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let id = Identity::generate().unwrap();
+    let relay = nodus_relay::serve_tls_with_spool(listener, None, &id).unwrap();
+    let port = relay.local_addr().unwrap().port();
+    let relay_addr = format!("tls://127.0.0.1:{port}");
+    let dir = fresh_dir("relay-list");
+    let a = open_in(&dir, "a.db", 1);
+    let mut ea = a.subscribe();
+    a.call_blocking(Command::SetSetting {
+        key: "profile.name".into(),
+        value: "Алиса".into(),
+    })
+    .unwrap();
+    a.call_blocking(Command::SetSetting {
+        key: "relay.address".into(),
+        value: format!("{dead}, {relay_addr}"),
+    })
+    .unwrap();
+    let EventData::Relay {
+        connected: true,
+        address,
+    } = wait_until(&mut ea, |d| {
+        matches!(
+            d,
+            EventData::Relay {
+                connected: true,
+                ..
+            }
+        )
+    })
+    else {
+        unreachable!()
+    };
+    assert_eq!(address, relay_addr);
+    let Reply::Settings(s) = a.call_blocking(Command::GetSettings).unwrap() else {
+        unreachable!()
+    };
+    let fp = nodus_protocol::tls::hex_fp(&id.fingerprint());
+    assert_eq!(
+        s.get("relay.pins").map(String::as_str),
+        Some(format!("{relay_addr}={fp}").as_str()),
+        "закреплён адрес живого"
+    );
+    relay.stop();
+}
+
 /// Слушатель принимает и IPv6 (`[::]`, v4‑mapped тоже), адрес `[::1]:порт`
 /// разбирается; знакомство и сообщение по IPv6‑петле.
 #[test]

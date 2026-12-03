@@ -8,7 +8,7 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-iced = { version = "0.14.0", features = ["svg", "lazy", "tokio", "qr_code", "image"] }
+iced = { version = "0.14.0", features = ["svg", "lazy", "tokio", "qr_code", "image", "advanced"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 rqrr = "0.11"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }

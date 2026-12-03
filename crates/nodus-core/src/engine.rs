@@ -664,6 +664,8 @@ fn run(
         seen: HashSet::new(),
         seen_order: Default::default(),
         relay_addr: None,
+        relays: Vec::new(),
+        relay_next: 0,
         relay: None,
         relay_gen: 0,
         db_key,
@@ -711,10 +713,12 @@ fn run(
     if let Some(addr) = storage::read_settings(&core.conn)
         .ok()
         .and_then(|s| s.get("relay.address").cloned())
-        .filter(|a| !a.trim().is_empty())
     {
-        core.relay_addr = Some(addr);
-        core.relay_connect();
+        core.relays = Core::relay_list(&addr);
+        if let Some(first) = core.relays.first().cloned() {
+            core.relay_addr = Some(first);
+            core.relay_connect();
+        }
     }
     let mut next_event_id = 1u64;
     let mut emit = |data: EventData| {
@@ -1551,8 +1555,11 @@ struct Core {
     /// путям, отбрасываются до расшифровки (OpenMLS не прощает повтора).
     seen: HashSet<[u8; 32]>,
     seen_order: std::collections::VecDeque<[u8; 32]>,
-    /// Релей (ADR‑029): адрес из настроек, живое соединение и его поколение.
+    /// Релей (ADR‑029): текущий адрес из настроек, живое соединение и его поколение.
     relay_addr: Option<String>,
+    /// Релеи из настроек по порядку: недоступный — пробуем следующий.
+    relays: Vec<String>,
+    relay_next: usize,
     relay: Option<RelayState>,
     relay_gen: u64,
     /// Ключ базы — для резервной копии (M9).
@@ -2686,10 +2693,20 @@ impl Core {
     // ── релей (ADR‑029) ──────────────────────────────────────────────────────
 
     /// Релей из настроек: пусто — выключить, иной — переподключиться.
+    /// Список релеев из одной настройки: через запятую, точку с запятой или пробел.
+    fn relay_list(address: &str) -> Vec<String> {
+        address
+            .split([',', ';'])
+            .flat_map(str::split_whitespace)
+            .map(str::to_owned)
+            .collect()
+    }
+
     fn set_relay(&mut self, address: &str, emit: &mut impl FnMut(EventData)) {
-        let address = address.trim().to_owned();
-        if address.is_empty() {
+        let list = Self::relay_list(address);
+        if list.is_empty() {
             let had = self.relay.is_some() || self.relay_dialing;
+            self.relays.clear();
             self.relay_addr = None;
             self.drop_relay();
             if !had {
@@ -2700,25 +2717,46 @@ impl Core {
             }
             return;
         }
-        if !address.contains(':') {
-            emit(EventData::Failed(
-                "Релей: нужен адрес вида «адрес:порт», например 203.0.113.7:7100".into(),
-            ));
+        if let Some(bad) = list.iter().find(|a| !a.contains(':')) {
+            emit(EventData::Failed(format!(
+                "Релей {bad}: нужен адрес вида «адрес:порт», например 203.0.113.7:7100"
+            )));
             return;
         }
-        if self.relay_addr.as_deref() == Some(address.as_str())
-            && (self.relay.is_some() || self.relay_dialing)
-        {
-            return; // уже этот
+        if list == self.relays && (self.relay.is_some() || self.relay_dialing) {
+            return; // уже эти
         }
-        let changed = self.relay_addr.as_deref() != Some(address.as_str());
-        self.relay_addr = Some(address);
+        self.relays = list;
+        self.relay_next = 0;
+        self.relay_addr = Some(self.relays[0].clone());
         self.drop_relay();
-        if changed && storage::set_setting(&self.conn, "relay.fp", "").is_ok() {
-            // Другой релей — другой сертификат: закрепляем заново при подключении.
+        // Отпечаток нового релея закрепится при подключении — старый не показываем.
+        if storage::set_setting(&self.conn, "relay.fp", "").is_ok() {
             emit(EventData::SettingsChanged("relay.fp".into(), String::new()));
         }
         self.relay_connect();
+    }
+
+    /// Релеев несколько: следующий по списку — пауза не растёт.
+    fn relay_rotate(&mut self) {
+        if self.relays.len() > 1 {
+            self.relay_next = (self.relay_next + 1) % self.relays.len();
+            self.relay_addr = Some(self.relays[self.relay_next].clone());
+        }
+    }
+
+    /// Закреплённые отпечатки по адресам: «адрес=отпечаток;…».
+    fn relay_pins(&self) -> Vec<(String, String)> {
+        storage::read_settings(&self.conn)
+            .ok()
+            .and_then(|s| s.get("relay.pins").cloned())
+            .map(|pins| {
+                pins.split(';')
+                    .filter_map(|p| p.split_once('='))
+                    .map(|(a, f)| (a.to_owned(), f.to_owned()))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn drop_relay(&mut self) {
@@ -2735,10 +2773,11 @@ impl Core {
         self.relay_dialing = true;
         self.relay_retry = None;
         // Закреплённый отпечаток сертификата TLS‑релея (TOFU при первом подключении).
-        let pin = storage::read_settings(&self.conn)
-            .ok()
-            .and_then(|s| s.get("relay.fp").cloned())
-            .and_then(|hex| nodus_protocol::tls::parse_fp(&hex));
+        let pin = self
+            .relay_pins()
+            .into_iter()
+            .find(|(a, _)| *a == addr)
+            .and_then(|(_, hex)| nodus_protocol::tls::parse_fp(&hex));
         crate::relay::connect(addr, self.relay_gen, pin, self.tx.clone());
     }
 
@@ -2762,6 +2801,17 @@ impl Core {
         // показываем в настройках; другой отпечаток сюда бы не дошёл.
         if let Some(fp) = link.fingerprint {
             let hex = nodus_protocol::tls::hex_fp(&fp);
+            // Отпечаток этого релея — в список закреплённых, в настройках — его.
+            if let Some(addr) = self.relay_addr.clone() {
+                let mut pins: Vec<_> = self
+                    .relay_pins()
+                    .into_iter()
+                    .filter(|(a, _)| *a != addr)
+                    .map(|(a, f)| format!("{a}={f}"))
+                    .collect();
+                pins.push(format!("{addr}={hex}"));
+                let _ = storage::set_setting(&self.conn, "relay.pins", &pins.join(";"));
+            }
             if storage::set_setting(&self.conn, "relay.fp", &hex).is_ok() {
                 emit(EventData::SettingsChanged("relay.fp".into(), hex));
             }
@@ -3048,8 +3098,14 @@ impl Core {
             connected: false,
             address: addr,
         });
-        self.relay_fails = self.relay_fails.saturating_add(1).min(4);
-        let wait = [5u64, 15, 30, 60][(self.relay_fails - 1) as usize];
+        // Релеев несколько: следующий по списку через те же 5 с — пауза не растёт.
+        self.relay_rotate();
+        let wait = if self.relays.len() > 1 {
+            5
+        } else {
+            self.relay_fails = self.relay_fails.saturating_add(1).min(4);
+            [5u64, 15, 30, 60][(self.relay_fails - 1) as usize]
+        };
         self.relay_retry = Some(Instant::now() + Duration::from_secs(wait));
     }
 
@@ -6732,6 +6788,7 @@ impl Core {
             if stale {
                 trace("релей: регистрация не завершилась за 15 с — заново");
                 self.drop_relay();
+                self.relay_rotate();
                 self.relay_retry = Some(Instant::now() + Duration::from_secs(5));
             }
             if !self.relay_dialing

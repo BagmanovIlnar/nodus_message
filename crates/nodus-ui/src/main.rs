@@ -5,6 +5,7 @@ mod audio;
 mod camera;
 mod demo;
 mod i18n;
+mod selectable;
 mod theme;
 mod view;
 
@@ -137,6 +138,18 @@ pub enum Message {
     JumpToMessage(i64),
     /// «Скопировать ссылку» на сообщение.
     CopyLink(i64),
+    /// Выделение текста мышью в сообщении: диапазон в символах (`None` — снято).
+    TextSelect(i64, Option<(usize, usize)>),
+    /// Ctrl/Cmd+C — скопировать выделенный фрагмент; клик левой кнопкой — снять выделение.
+    CopySelection,
+    ClickAnywhere,
+    /// Мультивыбор: начать с сообщения, отменить, переключить сообщение, действия.
+    SelectStart(i64),
+    SelectCancel,
+    ToggleSelect(i64),
+    SelectedCopy,
+    SelectedForward,
+    SelectedDelete,
     /// Клик по ссылке в тексте: `nodus://msg#` — переход, остальное — браузер.
     OpenLink(String),
     /// Строка «Поиск» в списке чатов: фильтр чатов и поиск по всем сообщениям.
@@ -505,11 +518,15 @@ pub struct App {
     pub highlight: Option<i64>,
     /// Переход к сообщению, которого нет на подгруженной странице: дочитываем и скроллим.
     pub jump_to: Option<i64>,
+    /// Выделенный мышью фрагмент: `(сообщение, начало, конец)` в символах.
+    pub selection: Option<(i64, usize, usize)>,
+    /// Режим мультивыбора и отмеченные сообщения.
+    pub selecting: Option<Vec<i64>>,
     pub dialog: Option<Dialog>,
     /// QR нашего приглашения для окна «Новый чат».
     pub qr: Option<iced::widget::qr_code::Data>,
-    /// Открыт список «Переслать…» для этого сообщения.
-    pub forward: Option<CoreMessage>,
+    /// Открыт список «Переслать…» для этих сообщений.
+    pub forward: Option<Vec<CoreMessage>>,
     /// Секция «Запросы» развёрнута.
     pub requests_open: bool,
     /// Миниатюры картинок-вложений по номеру сообщения.
@@ -747,6 +764,8 @@ impl App {
             global: Vec::new(),
             highlight: None,
             jump_to: None,
+            selection: None,
+            selecting: None,
             contact: None,
             devices: None,
             pair_request: None,
@@ -1279,6 +1298,25 @@ fn load(engine: &Engine, conversation_id: i64, before: Option<i64>) -> Task<Mess
 
 /// Переход к найденному: открыть чат, показать сообщение (его самого, если
 /// соседи ещё не подгружены) и подсветить.
+/// Выделенный фрагмент сообщения (или весь текст, если выделения нет) — для буфера.
+fn selected_text(m: &CoreMessage, selection: Option<(i64, usize, usize)>) -> Option<String> {
+    let plain: String = view::markup(&m.text).into_iter().map(|(t, _)| t).collect();
+    let (_, s, e) = selection?;
+    Some(plain.chars().skip(s).take(e.saturating_sub(s)).collect())
+}
+
+/// Отмеченные в режиме мультивыбора сообщения — в порядке чата.
+fn selected_messages(app: &App) -> Vec<&CoreMessage> {
+    let Some(ids) = &app.selecting else {
+        return Vec::new();
+    };
+    app.chats[app.selected]
+        .messages
+        .iter()
+        .filter(|m| ids.contains(&m.id))
+        .collect()
+}
+
 /// Сообщение этого чата — на виду (цитата ответа, ссылка на сообщение).
 /// Старше подгруженной страницы — дочитываем 100 сообщений до него.
 fn jump_to_message(app: &mut App, id: i64) -> Task<Message> {
@@ -1488,6 +1526,9 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             if app.forward.take().is_some() {
                 return Task::none();
             }
+            if app.selecting.take().is_some() {
+                return Task::none();
+            }
             if app.menu.take().is_some()
                 || app.chat_menu.take().is_some()
                 || app.settings.take().is_some()
@@ -1562,6 +1603,66 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::CopyLink(id) => {
             app.menu = None;
             return call(&app.engine, Command::MessageLink { id });
+        }
+        Message::TextSelect(id, range) => {
+            app.selection = range.map(|(s, e)| (id, s, e));
+            return Task::none();
+        }
+        Message::ClickAnywhere => {
+            app.selection = None;
+            return Task::none();
+        }
+        Message::CopySelection => {
+            return match app.chats[app.selected]
+                .messages
+                .iter()
+                .rev()
+                .find(|m| Some(m.id) == app.selection.map(|(id, _, _)| id))
+                .and_then(|m| selected_text(m, app.selection))
+            {
+                Some(text) => iced::clipboard::write(text),
+                None => Task::none(),
+            };
+        }
+        Message::SelectStart(id) => {
+            app.menu = None;
+            app.selection = None;
+            app.selecting = Some(vec![id]);
+            return Task::none();
+        }
+        Message::SelectCancel => {
+            app.selecting = None;
+            return Task::none();
+        }
+        Message::ToggleSelect(id) => {
+            if let Some(ids) = &mut app.selecting {
+                if ids.contains(&id) {
+                    ids.retain(|x| *x != id);
+                } else {
+                    ids.push(id);
+                }
+            }
+            return Task::none();
+        }
+        Message::SelectedCopy => {
+            let texts: Vec<String> = selected_messages(app)
+                .iter()
+                .map(|m| view::preview_text(m))
+                .collect();
+            app.selecting = None;
+            return iced::clipboard::write(texts.join("\n"));
+        }
+        Message::SelectedForward => {
+            let ms: Vec<CoreMessage> = selected_messages(app).into_iter().cloned().collect();
+            app.selecting = None;
+            app.forward = (!ms.is_empty()).then_some(ms);
+            return Task::none();
+        }
+        Message::SelectedDelete => {
+            // Свои удаляются у всех, чужие — только у себя (так делает движок).
+            let ids: Vec<i64> = selected_messages(app).iter().map(|m| m.id).collect();
+            app.selecting = None;
+            return Task::batch(ids.into_iter().map(|id| app.apply(Change::Delete(id))));
         }
         Message::OpenLink(url) => {
             app.menu = None;
@@ -2364,10 +2465,10 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         }
         Message::Forward(m) => {
             app.menu = None;
-            app.forward = Some(m);
+            app.forward = Some(vec![m]);
         }
         Message::ForwardTo(i) => {
-            let Some(m) = app.forward.take() else {
+            let Some(ms) = app.forward.take() else {
                 return Task::none();
             };
             let Some(chat) = app.chats.get(i) else {
@@ -2375,21 +2476,24 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             };
             // Заглушка — сразу в память, как обычная отправка в неё.
             if !chat.core {
-                return Task::batch([
-                    select(app, i),
-                    app.apply(Change::Send {
-                        text: m.text,
-                        reply_to: None,
-                    }),
-                ]);
+                return Task::batch(std::iter::once(select(app, i)).chain(ms.into_iter().map(
+                    |m| {
+                        app.apply(Change::Send {
+                            text: m.text,
+                            reply_to: None,
+                        })
+                    },
+                )));
             }
-            return call(
-                &app.engine,
-                Command::ForwardMessage {
-                    id: m.id,
-                    to: chat.id,
-                },
-            );
+            return Task::batch(ms.into_iter().map(|m| {
+                call(
+                    &app.engine,
+                    Command::ForwardMessage {
+                        id: m.id,
+                        to: chat.id,
+                    },
+                )
+            }));
         }
         Message::AttachPick => {
             return Task::future(async {
@@ -3019,6 +3123,16 @@ fn subscription(app: &App) -> Subscription<Message> {
                 modifiers,
                 ..
             }) if modifiers.control() => Some(Message::NextChat(!modifiers.shift())),
+            // Ctrl/Cmd+C — выделенный фрагмент сообщения (виджеты видят то же
+            // событие раньше, поэтому пишем в буфер после них).
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Character(c),
+                modifiers,
+                ..
+            }) if c == "c" && modifiers.command() => Some(Message::CopySelection),
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => {
+                Some(Message::ClickAnywhere)
+            }
             _ => None,
         }),
         iced::time::every(Duration::from_millis(700)).map(Message::Tick),
@@ -3219,7 +3333,7 @@ fn main() -> iced::Result {
             if let Some(id) = args.forward
                 && let Some(m) = app.chats[app.selected].messages.iter().find(|m| m.id == id)
             {
-                app.forward = Some(m.clone());
+                app.forward = Some(vec![m.clone()]);
             }
             (
                 app,
@@ -3582,6 +3696,77 @@ mod tests {
     ) {
         engine.call_blocking(Command::GetSettings).unwrap();
         drain(events, app);
+    }
+
+    /// Выделение фрагмента: `(сообщение, начало, конец)` хранится в приложении,
+    /// копируются символы без разметки, клик мимо — снимает выделение.
+    #[test]
+    fn text_selection_copy_and_clear() {
+        let (_engine, mut app, ms) = saved_app();
+        let _ = update(&mut app, Message::TextSelect(ms[0].id, Some((1, 3))));
+        assert_eq!(app.selection, Some((ms[0].id, 1, 3)));
+        let _ = update(&mut app, Message::ClickAnywhere);
+        assert_eq!(app.selection, None);
+        let _ = update(&mut app, Message::TextSelect(ms[0].id, Some((1, 3))));
+        let _ = update(&mut app, Message::CopySelection);
+        assert_eq!(
+            app.selection,
+            Some((ms[0].id, 1, 3)),
+            "копирование не снимает"
+        );
+        let m = CoreMessage {
+            text: "**жирный** текст".into(),
+            ..ms[0].clone()
+        };
+        assert_eq!(
+            selected_text(&m, Some((m.id, 0, 7))).as_deref(),
+            Some("жирный ")
+        );
+        assert_eq!(selected_text(&m, None), None);
+    }
+
+    /// Мультивыбор: «Выбрать сообщения» включает режим с текущим сообщением,
+    /// клик переключает отметку, «Удалить» убирает выбранные, Esc выходит из режима;
+    /// «Переслать» открывает список для нескольких сообщений сразу.
+    #[test]
+    fn multi_select_delete_forward_and_cancel() {
+        let (engine, mut app, ms) = saved_app();
+        let mut events = engine.subscribe();
+        let _ = update(&mut app, Message::SelectStart(ms[0].id));
+        assert_eq!(app.selecting, Some(vec![ms[0].id]));
+        assert!(app.menu.is_none());
+        let _ = update(&mut app, Message::ToggleSelect(ms[2].id));
+        let _ = update(&mut app, Message::ToggleSelect(ms[0].id));
+        assert_eq!(app.selecting, Some(vec![ms[2].id]));
+        let _ = update(&mut app, Message::SelectedForward);
+        assert_eq!(
+            app.forward
+                .as_ref()
+                .map(|v| v.iter().map(|m| m.id).collect::<Vec<_>>()),
+            Some(vec![ms[2].id])
+        );
+        let _ = update(&mut app, Message::Escape);
+        assert!(app.forward.is_none() && app.selecting.is_none());
+        // Два выбранных — удалены из базы, третье осталось.
+        let _ = update(&mut app, Message::SelectStart(ms[0].id));
+        let _ = update(&mut app, Message::ToggleSelect(ms[1].id));
+        let _ = update(&mut app, Message::SelectedDelete);
+        assert!(app.selecting.is_none());
+        settle(&engine, &mut events, &mut app);
+        assert_eq!(
+            app.chats[0]
+                .messages
+                .iter()
+                .map(|m| m.id)
+                .collect::<Vec<_>>(),
+            [ms[2].id]
+        );
+        // Клик по сообщению в режиме — переключает; Esc — выходит.
+        let _ = update(&mut app, Message::SelectStart(ms[2].id));
+        let _ = update(&mut app, Message::ToggleSelect(ms[2].id));
+        assert_eq!(app.selecting, Some(vec![]));
+        let _ = update(&mut app, Message::Escape);
+        assert!(app.selecting.is_none());
     }
 
     /// Меню сообщения в «Избранном»: каждое действие доходит до базы и обратно событием.

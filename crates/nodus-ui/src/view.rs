@@ -4,15 +4,16 @@ use crate::CallUi;
 use crate::Thumb;
 use crate::demo::{self, Chat, groups_with};
 use crate::i18n::tr;
+use crate::selectable::{self, Spans};
 use crate::theme::{self, Palette};
 use crate::{App, DIALOG_TARGET, EDITOR, FIND, MESSAGES, Menu, Message, Search};
 use iced::alignment::Vertical;
 use iced::keyboard::key::Named;
 use iced::widget::progress_bar;
-use iced::widget::text::{Rich, Span};
+use iced::widget::text::Span;
 use iced::widget::{
-    Column, Id, Stack, button, column, container, image, lazy, mouse_area, qr_code, rich_text, row,
-    scrollable, space, span, stack, svg, text_editor,
+    Column, Id, Stack, button, checkbox, column, container, image, lazy, mouse_area, qr_code,
+    rich_text, row, scrollable, space, span, stack, svg, text_editor,
 };
 use iced::widget::{text as iced_text, text_input as iced_text_input};
 
@@ -213,10 +214,21 @@ fn menu_overlay<'a>(app: &'a App, menu: Menu) -> El<'a> {
     if !m.service {
         items.push(quick_reactions(m, p));
     }
+    // Копируем выделенный фрагмент, если он есть в этом сообщении, иначе весь текст.
+    let copy = app
+        .selection
+        .filter(|(id, _, _)| *id == m.id)
+        .and_then(|sel| crate::selected_text(m, Some(sel)))
+        .unwrap_or_else(|| preview_text(m));
     items.extend([
         menu_item("Ответить", p, Message::Reply(m.clone())),
-        menu_item("Копировать", p, Message::Copy(preview_text(m))),
+        menu_item("Копировать", p, Message::Copy(copy)),
     ]);
+    items.push(menu_item(
+        "Выбрать сообщения",
+        p,
+        Message::SelectStart(m.id),
+    ));
     if !m.service {
         items.push(menu_item("Скопировать ссылку", p, Message::CopyLink(m.id)));
     }
@@ -795,7 +807,10 @@ fn settings_overlay<'a>(app: &'a App) -> El<'a> {
             ]
             .spacing(6.0),
             space::vertical().height(12.0),
-            sheet_label("Релей — для связи не из одной сети (tls://адрес:порт)", p),
+            sheet_label(
+                "Релей — для связи не из одной сети (tls://адрес:порт; несколько через запятую)",
+                p
+            ),
             text_input("tls://203.0.113.7:7100", &s.relay)
                 .on_input(Message::SettingsRelay)
                 .on_submit(Message::SettingsRelaySave)
@@ -1013,10 +1028,27 @@ fn dialog_overlay<'a>(app: &'a App) -> El<'a> {
     Stack::with_children(vec![veil, card]).into()
 }
 
+/// Режим мультивыбора: вместо композера — счётчик и действия, как в TD.
+fn selection_bar<'a>(n: usize, p: Palette) -> El<'a> {
+    row![
+        icon_button(X, p, Message::SelectCancel),
+        text(format!("{}: {n}", tr("Выбрано")))
+            .size(13.0)
+            .color(p.window_fg)
+            .width(Length::Fill),
+        sheet_button("Копировать", p, Message::SelectedCopy),
+        sheet_button("Переслать", p, Message::SelectedForward),
+        sheet_button_colored("Удалить", p, p.draft_fg, Message::SelectedDelete),
+    ]
+    .spacing(4.0)
+    .padding([8.0, 8.0])
+    .into()
+}
+
 /// «Переслать…»: в какой чат. Открытый чат (откуда) и «Запросы» не предлагаются.
 fn forward_overlay<'a>(app: &'a App) -> El<'a> {
     let p = app.palette();
-    let m = app.forward.as_ref().expect("список открыт");
+    let ms = app.forward.as_ref().expect("список открыт");
     let rows: Vec<El<'a>> = app
         .chats
         .iter()
@@ -1045,7 +1077,13 @@ fn forward_overlay<'a>(app: &'a App) -> El<'a> {
                 .font(theme::SEMIBOLD)
                 .size(16.0)
                 .color(p.window_bold_fg),
-            text(preview_text(m)).size(12.0).color(p.window_sub_fg),
+            text(if ms.len() == 1 {
+                preview_text(&ms[0])
+            } else {
+                format!("Сообщений: {}", ms.len())
+            })
+            .size(12.0)
+            .color(p.window_sub_fg),
             container(scrollable(Column::with_children(rows).spacing(2.0)).height(280.0))
                 .style(move |_| theme::surface(p.window_bg_over, 6.0)),
             row![sheet_button("Отмена", p, Message::Escape)],
@@ -2352,6 +2390,10 @@ fn message_list<'a>(app: &'a App) -> El<'a> {
             continue;
         }
         let highlight = app.highlight == Some(m.id);
+        let select = app
+            .selection
+            .filter(|(id, _, _)| *id == m.id)
+            .map(|(_, s, e)| (s, e));
         let row = lazy(
             RowKey {
                 m: m.clone(),
@@ -2360,6 +2402,12 @@ fn message_list<'a>(app: &'a App) -> El<'a> {
                 first: !prev.is_some_and(|x| groups_with(x, m)),
                 last: !next.is_some_and(|x| groups_with(m, x)),
                 highlight,
+                select,
+                selecting: app.selecting.is_some(),
+                selected: app
+                    .selecting
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(&m.id)),
                 thumb: app.thumbs.get(&m.id).and_then(|t| match t {
                     Thumb::Image(handle) => Some(ThumbKey(handle.clone())),
                     _ => None,
@@ -2419,6 +2467,11 @@ struct RowKey {
     last: bool,
     /// Подсветка сообщения, к которому перешли из поиска.
     highlight: bool,
+    /// Выделенный мышью фрагмент текста `(начало, конец)` в символах.
+    select: Option<(usize, usize)>,
+    /// Режим мультивыбора и отмечено ли это сообщение.
+    selecting: bool,
+    selected: bool,
     /// (id, имя, цитата) отвеченного сообщения — клик по цитате переходит к нему.
     reply: Option<(i64, String, String)>,
     /// Миниатюра картинки-вложения, когда готова.
@@ -2468,6 +2521,8 @@ fn message_row(row: &RowKey) -> El<'static> {
             row.first,
             row.last,
             row.highlight,
+            row.select,
+            row.selecting,
             row.reply.clone(),
             row.thumb.as_ref().map(|t| t.0.clone()),
             row.voice,
@@ -2479,6 +2534,14 @@ fn message_row(row: &RowKey) -> El<'static> {
         .spacing(8.0)
         .align_y(Vertical::Bottom)
         .padding(pad(if row.first { 6.0 } else { 1.0 }, 16.0, 0.0, 16.0));
+    // Мультивыбор, как в TD: чекбокс слева у каждого сообщения.
+    if row.selecting {
+        line = line.push(
+            checkbox(row.selected)
+                .size(20.0)
+                .on_toggle(move |_| Message::ToggleSelect(m.id)),
+        );
+    }
     // Своё — справа, как в TD; в «Избранном» — слева, как заметки себе.
     let mine = m.out() && m.conversation_id != nodus_core::SAVED_ID;
     if mine {
@@ -2498,7 +2561,9 @@ fn message_row(row: &RowKey) -> El<'static> {
     // Правый клик (на трекпаде — Ctrl+клик или клик двумя пальцами) — меню сообщения;
     // клик по «не отправлено» — послать ещё раз.
     let area = mouse_area(line).on_right_press(Message::OpenMenu(m.id));
-    if m.out() && m.display_state() == MsgState::Failed {
+    if row.selecting {
+        area.on_press(Message::ToggleSelect(m.id)).into()
+    } else if m.out() && m.display_state() == MsgState::Failed {
         area.on_press(Message::Retry(m.id)).into()
     } else {
         area.into()
@@ -2506,7 +2571,7 @@ fn message_row(row: &RowKey) -> El<'static> {
 }
 
 /// Что писать в цитате ответа и превью: текст или «Файл»/«Фото».
-fn preview_text(m: &Msg) -> String {
+pub(crate) fn preview_text(m: &Msg) -> String {
     match &m.attachment {
         Some(Attachment {
             kind: FileKind::Doc,
@@ -2539,6 +2604,8 @@ fn bubble(
     first: bool,
     last: bool,
     highlight: bool,
+    select: Option<(usize, usize)>,
+    selecting: bool,
     reply: Option<(i64, String, String)>,
     thumb: Option<iced::widget::image::Handle>,
     voice: Option<(u32, bool)>,
@@ -2618,7 +2685,7 @@ fn bubble(
     content = content.push(
         row![
             // максимум оставляет место часам и галочкам справа снизу
-            container(formatted(&m.text, p)).max_width(340.0),
+            container(formatted(m, p, select, selecting)).max_width(340.0),
             time_block(m, date_color, p)
         ]
         .spacing(6.0)
@@ -2921,7 +2988,7 @@ fn pill(p: Palette, label: &str, size: f32, margins: Padding) -> El<'static> {
 /// `` `код` `` (в нём разметка не действует), ссылки и `@упоминания`. Незакрытая
 /// разметка действует до конца текста.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Mark {
+pub(crate) struct Mark {
     bold: bool,
     italic: bool,
     strike: bool,
@@ -2930,7 +2997,7 @@ struct Mark {
     mention: bool,
 }
 
-fn markup(s: &str) -> Vec<(String, Mark)> {
+pub(crate) fn markup(s: &str) -> Vec<(String, Mark)> {
     let mut out: Vec<(String, Mark)> = Vec::new();
     let mut buf = String::new();
     let mut m = Mark::default();
@@ -2983,7 +3050,8 @@ fn markup(s: &str) -> Vec<(String, Mark)> {
     out
 }
 
-fn formatted(s: &str, p: Palette) -> Rich<'static, String, Message> {
+fn formatted(m: &Msg, p: Palette, select: Option<(usize, usize)>, selecting: bool) -> El<'static> {
+    let s = &m.text;
     let mut spans: Vec<Span<'static, String>> = markup(s)
         .into_iter()
         .map(|(text, m)| {
@@ -3012,10 +3080,25 @@ fn formatted(s: &str, p: Palette) -> Rich<'static, String, Message> {
     if spans.is_empty() {
         spans.push(span(String::new()));
     }
-    rich_text(spans)
-        .size(13.0)
-        .color(p.window_fg)
-        .on_link_click(Message::OpenLink)
+    let spans: Spans<'static> = spans;
+    // В мультивыборе клик по строке отмечает сообщение — выделение текста ни к чему.
+    if selecting {
+        return rich_text(spans)
+            .size(13.0)
+            .color(p.window_fg)
+            .on_link_click(Message::OpenLink)
+            .into();
+    }
+    let hl = p.accent.scale_alpha(0.35);
+    selectable::selectable(
+        selectable::highlight(spans, select, hl),
+        13.0,
+        p.window_fg,
+        m.id,
+        select,
+        Message::TextSelect,
+    )
+    .into()
 }
 
 // --- Композер --------------------------------------------------------------
@@ -3066,6 +3149,9 @@ fn composer<'a>(app: &'a App) -> El<'a> {
     let p = app.palette();
     if let Some(rec) = &app.recording {
         return recording_bar(rec.started, p);
+    }
+    if let Some(ids) = &app.selecting {
+        return selection_bar(ids.len(), p);
     }
     let has_text = !app.editor.is_empty();
     let send_color = if has_text { p.link_fg } else { p.window_sub_fg };
