@@ -13,7 +13,10 @@ pub mod stun;
 pub mod tls;
 mod verify;
 
-pub use invite::{INVITE_PREFIX, InviteError, invite_url, parse_invite_url, verify_invite};
+pub use invite::{
+    INVITE_PREFIX, InviteError, MSG_PREFIX, invite_url, message_url, parse_invite_url,
+    parse_message_url, verify_invite,
+};
 pub use preimage::{
     CHALLENGE_DOMAIN, DEVICE_CREDENTIAL_DOMAIN, DEVICE_REVOCATION_DOMAIN, ENVELOPE_SIGN_DOMAIN,
     HELLO_DOMAIN, PreimageError, RELAY_DOMAIN, aid, challenge, device_credential,

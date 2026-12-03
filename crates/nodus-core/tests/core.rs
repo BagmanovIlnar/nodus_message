@@ -2752,6 +2752,77 @@ fn incoming_handshakes_are_capped() {
     ));
 }
 
+/// Ссылка на сообщение `nodus://msg#группа.автор.номер`: у своего и у чужого
+/// сообщения, открывается на той стороне, где чат есть; битая ссылка и ссылка на
+/// неизвестный чат — ошибки, а не паника.
+#[test]
+fn message_links_resolve_on_both_sides() {
+    let dir = fresh_dir("msglink");
+    let (a, b) = (open_in(&dir, "a.db", 1), open_in(&dir, "b.db", 2));
+    let mut ea = a.subscribe();
+    let mut eb = b.subscribe();
+    names(&a, &b);
+    let (url, _) = invite(&b);
+    a.call_blocking(Command::Connect { target: url }).unwrap();
+    let conv_a = match wait_until(
+        &mut ea,
+        |d| matches!(d, EventData::ConversationUpdated(c) if c.is_secured() && c.title == "Боб"),
+    ) {
+        EventData::ConversationUpdated(c) => c,
+        _ => unreachable!(),
+    };
+    let m = send(&a, conv_a.id, "сообщение со ссылкой");
+    let EventData::MessageAdded(mb) = wait_until(
+        &mut eb,
+        |d| matches!(d, EventData::MessageAdded(m) if m.text == "сообщение со ссылкой"),
+    ) else {
+        unreachable!()
+    };
+    // Ссылка на своё (у Алисы) и на чужое (у Боба) — одна и та же: автор — Алиса.
+    let Reply::Link(link) = a.call_blocking(Command::MessageLink { id: m.id }).unwrap() else {
+        unreachable!()
+    };
+    let Reply::Link(link_b) = b.call_blocking(Command::MessageLink { id: mb.id }).unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(link, link_b);
+    assert!(link.starts_with("nodus://msg#"), "{link}");
+    // У Боба ссылка ведёт на его копию, у Алисы — на её.
+    let Reply::LinkTarget(found) = b
+        .call_blocking(Command::OpenMessageLink { url: link.clone() })
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (found.id, found.text.as_str()),
+        (mb.id, "сообщение со ссылкой")
+    );
+    let Reply::LinkTarget(found) = a
+        .call_blocking(Command::OpenMessageLink { url: link })
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (found.id, found.text.as_str()),
+        (m.id, "сообщение со ссылкой")
+    );
+    // Третье лицо без этого чата и просто битая строка.
+    assert!(matches!(
+        a.call_blocking(Command::OpenMessageLink {
+            url: "nodus://msg#00.00.1".into()
+        }),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        a.call_blocking(Command::OpenMessageLink {
+            url: "nodus://invite#nope".into()
+        }),
+        Err(Error::Invalid(_))
+    ));
+}
+
 /// TLS к релею (ADR‑031): `tls://` — рукопожатие и чат как по обычному релею,
 /// отпечаток сертификата закрепляется в настройках; релей с другим сертификатом
 /// по тому же адресу — «отпечаток не совпадает», соединение не устанавливается.

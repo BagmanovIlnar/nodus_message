@@ -33,6 +33,36 @@ pub fn invite_url(invite: &Invite) -> Result<String, InviteError> {
     ))
 }
 
+/// Ссылка на сообщение: `nodus://msg#<группа MLS hex>.<автор AID hex>.<номер у автора>`.
+/// Найдёт сообщение любой, у кого есть эта группа (диалог или общий чат).
+pub const MSG_PREFIX: &str = "nodus://msg#";
+
+pub fn message_url(group: &[u8], sender: &[u8], seq: i64) -> String {
+    format!("{MSG_PREFIX}{}.{}.{seq}", hex(group), hex(sender))
+}
+
+pub fn parse_message_url(url: &str) -> Option<(Vec<u8>, Vec<u8>, i64)> {
+    let rest = url.trim().strip_prefix(MSG_PREFIX)?;
+    let (g, rest) = rest.split_once('.')?;
+    let (a, n) = rest.split_once('.')?;
+    Some((unhex(g)?, unhex(a)?, n.parse().ok()?))
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    (s.len() % 2 == 1).then_some(()).map_or_else(
+        || {
+            (0..s.len() / 2)
+                .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok())
+                .collect()
+        },
+        |_| None,
+    )
+}
+
 pub fn parse_invite_url(url: &str) -> Result<Invite, InviteError> {
     let body = url
         .trim()

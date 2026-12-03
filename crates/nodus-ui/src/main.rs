@@ -133,6 +133,12 @@ pub enum Message {
     FindClose,
     /// Переход к найденному сообщению.
     JumpTo(SearchHit),
+    /// Переход к сообщению этого чата: цитата ответа, ссылка `nodus://msg#`.
+    JumpToMessage(i64),
+    /// «Скопировать ссылку» на сообщение.
+    CopyLink(i64),
+    /// Клик по ссылке в тексте: `nodus://msg#` — переход, остальное — браузер.
+    OpenLink(String),
     /// Строка «Поиск» в списке чатов: фильтр чатов и поиск по всем сообщениям.
     Search(String),
     SearchDone {
@@ -1270,6 +1276,28 @@ fn load(engine: &Engine, conversation_id: i64) -> Task<Message> {
 
 /// Переход к найденному: открыть чат, показать сообщение (его самого, если
 /// соседи ещё не подгружены) и подсветить.
+/// Сообщение этого чата — на виду (цитата ответа, ссылка на сообщение).
+fn jump_to_message(app: &mut App, id: i64) -> Task<Message> {
+    app.highlight = Some(id);
+    iced::widget::operation::snap_to(
+        Id::from(format!("msg-{id}")),
+        iced::widget::scrollable::RelativeOffset {
+            x: None,
+            y: Some(0.2),
+        },
+    )
+}
+
+/// Отдать ссылку системе: браузер или приложение по схеме.
+fn open_url(url: &str) {
+    let cmd = match std::env::consts::OS {
+        "macos" => ("open", vec![url]),
+        "windows" => ("cmd", vec!["/c", "start", "", url]),
+        _ => ("xdg-open", vec![url]),
+    };
+    let _ = std::process::Command::new(cmd.0).args(cmd.1).spawn();
+}
+
 fn jump_to(app: &mut App, hit: SearchHit) -> Task<Message> {
     let m = hit.message;
     let Some(i) = app.chat_index(m.conversation_id) else {
@@ -1516,6 +1544,19 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             return iced::widget::operation::focus(EDITOR.clone());
         }
         Message::JumpTo(hit) => return jump_to(app, hit),
+        Message::JumpToMessage(id) => return jump_to_message(app, id),
+        Message::CopyLink(id) => {
+            app.menu = None;
+            return call(&app.engine, Command::MessageLink { id });
+        }
+        Message::OpenLink(url) => {
+            app.menu = None;
+            if url.starts_with(nodus_protocol::MSG_PREFIX) {
+                return call(&app.engine, Command::OpenMessageLink { url });
+            }
+            open_url(&url);
+            return Task::none();
+        }
         Message::Search(q) => {
             app.query = q.clone();
             app.global.clear();
@@ -1753,6 +1794,8 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                     d.recovery = Some(words);
                 }
             }
+            Reply::Link(url) => return iced::clipboard::write(url),
+            Reply::LinkTarget(m) => return jump_to_message(app, m.id),
             Reply::Conversation(c) => {
                 let refresh = app.contact.is_some();
                 let _ = app.upsert_conversation(&c);

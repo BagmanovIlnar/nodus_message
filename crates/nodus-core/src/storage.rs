@@ -1437,6 +1437,46 @@ type Row = (
     Option<Vec<u8>>,
 );
 
+/// AID автора в группе (`sender_aid`); в личных и у своих пусто.
+pub(crate) fn sender_aid(conn: &Connection, message_id: i64) -> Result<Option<Vec<u8>>, Error> {
+    Ok(conn
+        .query_row(
+            "SELECT sender_aid FROM messages WHERE id = ?1",
+            [message_id],
+            |r| r.get::<_, Option<Vec<u8>>>(0),
+        )
+        .optional()
+        .map_err(Error::from)?
+        .flatten())
+}
+
+/// Сообщение по ссылке `nodus://msg#`: группа MLS, автор и его номер. Свои
+/// сообщения (`own`) — `sender = ''` и номером служит `id`; в личных чатах
+/// `sender_aid` пуст — подходит любое входящее с таким номером (чат один).
+pub(crate) fn message_by_ref(
+    conn: &Connection,
+    group: &[u8],
+    sender: &[u8],
+    seq: i64,
+    own: bool,
+) -> Result<Option<crate::model::Message>, Error> {
+    let id: Option<i64> = conn
+        .query_row(
+            "SELECT m.id FROM messages m JOIN conversations c ON c.id = m.conversation_id
+             WHERE c.group_id = ?1
+               AND (m.remote_id = ?2 OR (?4 AND m.sender = '' AND m.id = ?2))
+               AND (m.sender_aid = ?3 OR (?4 AND m.sender = '')
+                    OR (NOT ?4 AND (m.sender_aid IS NULL OR length(m.sender_aid) = 0)))",
+            params![group, seq, sender, own],
+            |r| r.get(0),
+        )
+        .ok();
+    match id {
+        Some(id) => Ok(message(conn, id)?),
+        None => Ok(None),
+    }
+}
+
 /// Сколько сообщений в одном пакете догона.
 pub(crate) const CATCH_UP: usize = 200;
 
@@ -1912,15 +1952,18 @@ pub(crate) fn messages_with_files(
     rows.map(|r| r.map_err(Error::from)).collect()
 }
 
-/// Номер сообщения у отправителя (у входящих).
+/// Номер сообщения у отправителя (у входящих); у своих, отправленных с этого
+/// устройства, пусто — номером служит сам `id`.
 pub(crate) fn remote_id(conn: &Connection, message_id: i64) -> Result<Option<i64>, Error> {
-    conn.query_row(
-        "SELECT remote_id FROM messages WHERE id = ?1",
-        [message_id],
-        |r| r.get(0),
-    )
-    .optional()
-    .map_err(Error::from)
+    Ok(conn
+        .query_row(
+            "SELECT remote_id FROM messages WHERE id = ?1",
+            [message_id],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .optional()
+        .map_err(Error::from)?
+        .flatten())
 }
 
 /// «12 Б», «1,2 МБ» — размер в карточке вложения.

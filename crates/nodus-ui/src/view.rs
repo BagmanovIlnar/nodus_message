@@ -218,6 +218,9 @@ fn menu_overlay<'a>(app: &'a App, menu: Menu) -> El<'a> {
         menu_item("Копировать", p, Message::Copy(preview_text(m))),
     ]);
     if !m.service {
+        items.push(menu_item("Скопировать ссылку", p, Message::CopyLink(m.id)));
+    }
+    if !m.service {
         items.push(menu_item("Переслать", p, Message::Forward(m.clone())));
     }
     if m.out() && m.display_state() == MsgState::Failed {
@@ -2372,6 +2375,7 @@ fn message_list<'a>(app: &'a App) -> El<'a> {
                     .and_then(|id| msgs.iter().rev().find(|x| x.id == id))
                     .map(|q| {
                         (
+                            q.id,
                             if q.out() {
                                 "Вы".to_owned()
                             } else {
@@ -2415,8 +2419,8 @@ struct RowKey {
     last: bool,
     /// Подсветка сообщения, к которому перешли из поиска.
     highlight: bool,
-    /// (имя, цитата) отвеченного сообщения
-    reply: Option<(String, String)>,
+    /// (id, имя, цитата) отвеченного сообщения — клик по цитате переходит к нему.
+    reply: Option<(i64, String, String)>,
     /// Миниатюра картинки-вложения, когда готова.
     thumb: Option<ThumbKey>,
     /// Альбом: номер сообщения в нём и все картинки (`(id, миниатюра)`).
@@ -2535,7 +2539,7 @@ fn bubble(
     first: bool,
     last: bool,
     highlight: bool,
-    reply: Option<(String, String)>,
+    reply: Option<(i64, String, String)>,
     thumb: Option<iced::widget::image::Handle>,
     voice: Option<(u32, bool)>,
 ) -> El<'static> {
@@ -2576,23 +2580,28 @@ fn bubble(
     };
 
     let mut content = column![].spacing(3.0);
-    if let Some((name, quote)) = &reply {
+    if let Some((id, name, quote)) = &reply {
         let bar = if m.out() { p.reply_out } else { p.reply_in };
+        let jump = Message::JumpToMessage(*id);
+        let name = name.clone();
+        let quote = quote.clone();
         content = content.push(
-            row![
-                container(space::horizontal().width(2.0).height(36.0))
-                    .style(move |_| theme::surface(bar, 2.0)),
-                column![
-                    text(name.clone())
-                        .font(theme::SEMIBOLD)
-                        .size(13.0)
-                        .color(bar),
-                    text(quote.clone()).size(13.0).color(p.window_sub_fg),
+            button(
+                row![
+                    container(space::horizontal().width(2.0).height(36.0))
+                        .style(move |_| theme::surface(bar, 2.0)),
+                    column![
+                        text(name).font(theme::SEMIBOLD).size(13.0).color(bar),
+                        text(quote).size(13.0).color(p.window_sub_fg),
+                    ]
+                    .spacing(1.0),
                 ]
-                .spacing(1.0),
-            ]
-            .spacing(10.0)
-            .align_y(Alignment::Center),
+                .spacing(10.0)
+                .align_y(Alignment::Center),
+            )
+            .padding(0)
+            .style(theme::flat_button(p))
+            .on_press(jump),
         );
     }
     if let Some(from) = &m.forwarded_from {
@@ -2951,7 +2960,11 @@ fn markup(s: &str) -> Vec<(String, Mark)> {
             flush(&mut out, &mut buf, m);
             m.code = !m.code;
             i += 1;
-        } else if !m.code && (rest.starts_with("http://") || rest.starts_with("https://")) {
+        } else if !m.code
+            && (rest.starts_with("http://")
+                || rest.starts_with("https://")
+                || rest.starts_with("nodus://"))
+        {
             let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
             flush(&mut out, &mut buf, m);
             out.push((rest[..end].to_owned(), Mark { link: true, ..m }));
@@ -2999,7 +3012,10 @@ fn formatted(s: &str, p: Palette) -> Rich<'static, String, Message> {
     if spans.is_empty() {
         spans.push(span(String::new()));
     }
-    rich_text(spans).size(13.0).color(p.window_fg)
+    rich_text(spans)
+        .size(13.0)
+        .color(p.window_fg)
+        .on_link_click(Message::OpenLink)
 }
 
 // --- Композер --------------------------------------------------------------
@@ -3281,6 +3297,18 @@ mod tests {
                 (s("@ян"), m(false, false, false, false, false, true)),
                 (s(" и "), Mark::default()),
                 (s("старое"), m(false, false, true, false, false, false)),
+            ]
+        );
+        // Ссылка на сообщение — тоже ссылка: клик ведёт к сообщению, не в браузер.
+        assert_eq!(
+            markup("см nodus://msg#aa.bb.7 тут"),
+            vec![
+                (s("см "), Mark::default()),
+                (
+                    s("nodus://msg#aa.bb.7"),
+                    m(false, false, false, false, true, false)
+                ),
+                (s(" тут"), Mark::default()),
             ]
         );
         assert_eq!(markup(""), Vec::new());

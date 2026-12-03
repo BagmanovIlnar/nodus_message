@@ -180,6 +180,14 @@ pub enum Command {
     OwnDevices,
     /// Ключ восстановления (24 слова): новый аккаунт с тем же корнем.
     RecoveryKey,
+    /// Ссылка на сообщение `nodus://msg#…` — для «Скопировать ссылку».
+    MessageLink {
+        id: i64,
+    },
+    /// Сообщение по ссылке: найдено — `Reply::LinkTarget` для перехода к нему.
+    OpenMessageLink {
+        url: String,
+    },
     /// Отозвать своё устройство: лист уходит из всех групп, соединение рвётся.
     /// Другое своё устройство в сети — попросим его (наименьший ключ), чтобы
     /// два одновременных отзыва не раскололи эпоху MLS.
@@ -319,6 +327,10 @@ pub enum Reply {
     Text(String),
     StorageStats(StorageStats),
     Invite(String),
+    /// Ссылка на сообщение `nodus://msg#…`.
+    Link(String),
+    /// Сообщение по ссылке — UI переходит к нему.
+    LinkTarget(Box<Message>),
     Contact(ContactInfo),
     Members(Vec<Member>),
     File(Vec<u8>),
@@ -1063,6 +1075,38 @@ fn handle(c: &mut Core, cmd: Command, emit: &mut impl FnMut(EventData)) -> Resul
         }
         Command::OwnDevices => Reply::Devices(c.own_devices()),
         Command::RecoveryKey => Reply::Text(crate::identity::recovery_words(&conn)?),
+        Command::MessageLink { id } => {
+            let m = storage::message(&conn, id)?
+                .ok_or_else(|| Error::NotFound(format!("сообщение {id}")))?;
+            let conv = storage::conversation(&conn, m.conversation_id)?
+                .ok_or_else(|| Error::NotFound(format!("чат {}", m.conversation_id)))?;
+            // Своё, отправленное здесь: номер у автора — сам `id`.
+            let seq = storage::remote_id(&conn, id)?.unwrap_or(m.id);
+            let Some(group) = conv.group_id else {
+                return Err(Error::Invalid("у этого сообщения нет ссылки".into()));
+            };
+            // Кто автор: своё — мы, в группе — AID из строки, в личном — собеседник.
+            let sender = if m.sender.is_empty() {
+                c.mls.aid.clone()
+            } else {
+                storage::sender_aid(&conn, id)?
+                    .or(conv.peer_aid)
+                    .unwrap_or_default()
+            };
+            Reply::Link(nodus_protocol::message_url(&group, &sender, seq))
+        }
+        Command::OpenMessageLink { url } => {
+            let (group, sender, seq) = nodus_protocol::parse_message_url(&url)
+                .ok_or_else(|| Error::Invalid("это не ссылка на сообщение".into()))?;
+            let m = storage::message_by_ref(&conn, &group, &sender, seq, sender == c.mls.aid)?
+            .ok_or_else(|| {
+                Error::Invalid(
+                    "Этого сообщения нет на устройстве: возможно, чат удалён или устройство привязано позже"
+                        .into(),
+                )
+            })?;
+            Reply::LinkTarget(Box::new(m))
+        }
         Command::RevokeOwnDevice { device_pk } => {
             // Кто выполняет: наименьший ключ среди своих устройств в сети
             // (включая это) — одинаковый на взгляд всех, кто видит друг друга.
